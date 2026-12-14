@@ -12,6 +12,9 @@ import argparse
 import json
 import os
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -1019,22 +1022,44 @@ def _fmt_opt(val: Any, suffix: str = "") -> str:
 
 def format_markdown_table(rows: Sequence[Mapping[str, Any]]) -> str:
     """Render A/B benchmark summary rows as a GitHub-Flavored Markdown comparison table."""
-    headers = [
-        "Variant",
-        "Formatter / Memory",
-        "Goal",
-        "Milestones",
-        "Steps",
-        "Ticks",
-        "S1 / S2 Calls",
-        "Mean Lat (S1 / Chat)",
-        "Tokens (In / Out)",
-        "Error Rate",
-        "Stuck",
+    distinct_tasks = {r.get("task") for r in rows if r.get("task") is not None}
+    distinct_seeds = {r.get("seed") for r in rows if r.get("seed") is not None}
+    include_task_seed = len(distinct_tasks) > 1 or len(distinct_seeds) > 1
+
+    headers: list[str] = []
+    if include_task_seed:
+        headers.extend(["Task", "Seed"])
+    headers.extend(
+        [
+            "Variant",
+            "Formatter / Memory",
+            "Goal",
+            "Milestones",
+            "Steps",
+            "Ticks",
+            "S1 / S2 Calls",
+            "Mean Lat (S1 / Chat)",
+            "Tokens (In / Out)",
+            "Error Rate",
+            "Stuck",
+        ]
+    )
+    align = (["---", "---:"] if include_task_seed else []) + [
+        "---",
+        "---",
+        "---:",
+        "---:",
+        "---:",
+        "---:",
+        "---:",
+        "---:",
+        "---:",
+        "---:",
+        "---:",
     ]
     lines = [
         "| " + " | ".join(headers) + " |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "|" + "|".join(align) + "|",
     ]
     for r in rows:
         goal_str = "PASS" if r.get("goal_reached") else str(r.get("termination_reason", "-"))
@@ -1046,72 +1071,255 @@ def format_markdown_table(rows: Sequence[Mapping[str, Any]]) -> str:
         err_val = r.get("error_rate")
         err_str = f"{err_val * 100:.1f}%" if isinstance(err_val, (int, float)) else "-"
         fmt_mem = f"{r.get('formatter', '-')} / {r.get('memory', '-')}"
-        cells = [
-            str(r.get("label", "-")),
-            fmt_mem,
-            goal_str,
-            ms_str,
-            str(r.get("steps_executed", 0)),
-            str(r.get("elapsed_game_ticks", 0)),
-            calls_str,
-            lat_str,
-            tok_str,
-            err_str,
-            str(r.get("stuck_detections", 0)),
-        ]
+        cells: list[str] = []
+        if include_task_seed:
+            cells.extend([str(r.get("task", "-")), str(r.get("seed", "-"))])
+        cells.extend(
+            [
+                str(r.get("label", "-")),
+                fmt_mem,
+                goal_str,
+                ms_str,
+                str(r.get("steps_executed", 0)),
+                str(r.get("elapsed_game_ticks", 0)),
+                calls_str,
+                lat_str,
+                tok_str,
+                err_str,
+                str(r.get("stuck_detections", 0)),
+            ]
+        )
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
+
+
+def _safe_filename_stem(task: BenchmarkTaskSpec, variant: ABVariantSpec) -> str:
+    safe_label = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in variant.label)
+    return f"{task.name}_seed{task.seed}_{safe_label}"
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _execute_single_run(
+    task: BenchmarkTaskSpec,
+    variant: ABVariantSpec,
+    *,
+    save_trajectories_dir: Path | None,
+    render_replays_dir: Path | None,
+    render_mp4: bool,
+    io_lock: threading.Lock,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, str] | None]:
+    formatter = build_formatter(variant.formatter_type)
+    memory = build_memory(variant.memory_type)
+    policy = build_policy(variant, task, formatter)
+    env_cfg = FactorioEnvConfig(
+        mode=task.mode,
+        scenario=task.scenario,
+        seed=task.seed,
+        starting_items=task.starting_items,
+        enable_recycler=False,
+        pause_when_idle=True,
+        game_speed=task.game_speed,
+    )
+    stem = _safe_filename_stem(task, variant)
+    save_path: Path | None = (save_trajectories_dir / f"{stem}.json") if save_trajectories_dir is not None else None
+
+    with FactorioEnv(env_cfg) as env:
+        runner = AgentRunner(
+            env,
+            policy,
+            formatter=formatter,
+            memory=memory,
+            goal=task.goal,
+            max_steps=task.max_steps,
+            stall_patience=task.stall_patience,
+            stop_condition=task.stop_condition,
+        )
+        traj = runner.run(reset=True, save_trajectory_path=None)
+
+    if save_path is not None:
+        payload_text = json.dumps(traj, indent=2, ensure_ascii=False)
+        with io_lock:
+            _write_text_atomic(save_path, payload_text)
+
+    replay_info: dict[str, str] | None = None
+    if render_replays_dir is not None:
+        from .replay_renderer import render_replay_html, render_replay_mp4
+
+        html_path = render_replays_dir / f"{stem}.html"
+        title = f"Factorio 2.1.25 — {task.name} (seed={task.seed}, {variant.label})"
+        with io_lock:
+            render_replays_dir.mkdir(parents=True, exist_ok=True)
+        render_replay_html(traj, html_path, title=title)
+        replay_info = {"html": str(html_path)}
+        if render_mp4:
+            mp4_path = render_replays_dir / f"{stem}.mp4"
+            render_replay_mp4(traj, mp4_path)
+            replay_info["mp4"] = str(mp4_path)
+
+    row = summarize_trajectory(variant.label, task.name, traj)
+    if save_path is not None:
+        row["trajectory_path"] = str(save_path)
+    if replay_info is not None:
+        row["replay_html_path"] = replay_info["html"]
+        if "mp4" in replay_info:
+            row["replay_mp4_path"] = replay_info["mp4"]
+    return row, traj, replay_info
+
+
+def run_parallel_benchmark(
+    jobs: Sequence[tuple[BenchmarkTaskSpec, ABVariantSpec]],
+    *,
+    parallel: int = 1,
+    save_trajectories_dir: str | Path | None = None,
+    render_replays_dir: str | Path | None = None,
+    render_mp4: bool = False,
+    out_json: str | Path | None = None,
+    out_md: str | Path | None = None,
+) -> dict[str, Any]:
+    """Execute `(task, variant)` runs sequentially or concurrently via `ThreadPoolExecutor`.
+
+    Each worker instantiates an isolated `FactorioEnv` (unique temp directory + `fcntl`/thread
+    serialized dynamic UDP & RCON ports) and shares the configured LLM server for continuous batching.
+    """
+    if int(parallel) < 1:
+        raise ValueError("parallel must be >= 1")
+    eff_parallel = int(parallel)
+    traj_dir = Path(save_trajectories_dir) if save_trajectories_dir is not None else None
+    replay_dir = Path(render_replays_dir) if render_replays_dir is not None else None
+    if traj_dir is not None:
+        traj_dir.mkdir(parents=True, exist_ok=True)
+    if replay_dir is not None:
+        replay_dir.mkdir(parents=True, exist_ok=True)
+
+    io_lock = threading.Lock()
+    t0 = time.monotonic()
+    ordered_rows: list[dict[str, Any] | None] = [None] * len(jobs)
+    replays: dict[str, dict[str, str]] = {}
+
+    if eff_parallel == 1 or len(jobs) <= 1:
+        for idx, (task, variant) in enumerate(jobs):
+            row, _traj, replay_info = _execute_single_run(
+                task,
+                variant,
+                save_trajectories_dir=traj_dir,
+                render_replays_dir=replay_dir,
+                render_mp4=render_mp4,
+                io_lock=io_lock,
+            )
+            ordered_rows[idx] = row
+            if replay_info is not None:
+                replays[_safe_filename_stem(task, variant)] = replay_info
+    else:
+        max_workers = min(eff_parallel, len(jobs))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            future_map = {
+                pool.submit(
+                    _execute_single_run,
+                    task,
+                    variant,
+                    save_trajectories_dir=traj_dir,
+                    render_replays_dir=replay_dir,
+                    render_mp4=render_mp4,
+                    io_lock=io_lock,
+                ): (idx, task, variant)
+                for idx, (task, variant) in enumerate(jobs)
+            }
+            for fut in as_completed(future_map):
+                idx, task, variant = future_map[fut]
+                row, _traj, replay_info = fut.result()
+                ordered_rows[idx] = row
+                if replay_info is not None:
+                    replays[_safe_filename_stem(task, variant)] = replay_info
+
+    wall_seconds = round(time.monotonic() - t0, 3)
+    rows = [r for r in ordered_rows if r is not None]
+    md_table = format_markdown_table(rows)
+
+    unique_tasks = list(
+        {
+            (t.name, t.seed, t.max_steps, t.stall_patience, t.game_speed): t
+            for t, _v in jobs
+        }.values()
+    )
+    primary_task = unique_tasks[0] if unique_tasks else None
+    report: dict[str, Any] = {
+        "parallel_workers": eff_parallel,
+        "wall_seconds": wall_seconds,
+        "tasks": [
+            {
+                "name": t.name,
+                "mode": t.mode,
+                "scenario": t.scenario,
+                "seed": t.seed,
+                "goal": t.goal,
+                "max_steps": t.max_steps,
+                "stall_patience": t.stall_patience,
+                "game_speed": t.game_speed,
+            }
+            for t in unique_tasks
+        ],
+        "results": rows,
+        "markdown_table": md_table,
+    }
+    if primary_task is not None and len(unique_tasks) == 1:
+        report["task"] = report["tasks"][0]
+    if replays:
+        report["replays"] = replays
+
+    if out_json is not None:
+        _write_text_atomic(Path(out_json), json.dumps(report, indent=2, ensure_ascii=False))
+
+    if out_md is not None:
+        if primary_task is not None and len(unique_tasks) == 1:
+            header = (
+                f"# Factorio 2.1.25 A/B Comparison (`{primary_task.name}`, `seed={primary_task.seed}`)\n\n"
+                f"- **Goal**: {primary_task.goal}\n"
+                f"- **Max Steps**: {primary_task.max_steps}, **Game Speed**: {primary_task.game_speed}x, "
+                f"**Parallel Workers**: {eff_parallel}, **Wall Seconds**: {wall_seconds}s\n\n"
+            )
+        else:
+            task_summary = ", ".join(f"{t.name}(seed={t.seed})" for t in unique_tasks)
+            header = (
+                f"# Factorio 2.1.25 Parallel Benchmark Matrix\n\n"
+                f"- **Tasks**: {task_summary}\n"
+                f"- **Parallel Workers**: {eff_parallel}, **Wall Seconds**: {wall_seconds}s\n\n"
+            )
+        _write_text_atomic(Path(out_md), header + md_table + "\n")
+
+    return report
 
 
 def run_ab_benchmark(
     task: BenchmarkTaskSpec,
     variants: Sequence[ABVariantSpec],
     *,
+    parallel: int = 1,
     save_trajectories_dir: str | Path | None = None,
+    render_replays_dir: str | Path | None = None,
+    render_mp4: bool = False,
     out_json: str | Path | None = None,
     out_md: str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute all variants on the same fixed seed & task spec and return aggregated report."""
-    rows: list[dict[str, Any]] = []
-    trajectories: dict[str, dict[str, Any]] = {}
-
-    for variant in variants:
-        formatter = build_formatter(variant.formatter_type)
-        memory = build_memory(variant.memory_type)
-        policy = build_policy(variant, task, formatter)
-        env_cfg = FactorioEnvConfig(
-            mode=task.mode,
-            scenario=task.scenario,
-            seed=task.seed,
-            starting_items=task.starting_items,
-            enable_recycler=False,
-            pause_when_idle=True,
-            game_speed=task.game_speed,
-        )
-        save_path: Path | None = None
-        if save_trajectories_dir is not None:
-            safe_label = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in variant.label)
-            save_path = Path(save_trajectories_dir) / f"{task.name}_seed{task.seed}_{safe_label}.json"
-
-        with FactorioEnv(env_cfg) as env:
-            runner = AgentRunner(
-                env,
-                policy,
-                formatter=formatter,
-                memory=memory,
-                goal=task.goal,
-                max_steps=task.max_steps,
-                stall_patience=task.stall_patience,
-                stop_condition=task.stop_condition,
-            )
-            traj = runner.run(reset=True, save_trajectory_path=save_path)
-        row = summarize_trajectory(variant.label, task.name, traj)
-        rows.append(row)
-        trajectories[variant.label] = traj
-
-    md_table = format_markdown_table(rows)
-    report = {
-        "task": {
+    jobs = [(task, variant) for variant in variants]
+    report = run_parallel_benchmark(
+        jobs,
+        parallel=parallel,
+        save_trajectories_dir=save_trajectories_dir,
+        render_replays_dir=render_replays_dir,
+        render_mp4=render_mp4,
+        out_json=out_json,
+        out_md=out_md,
+    )
+    report.setdefault(
+        "task",
+        {
             "name": task.name,
             "mode": task.mode,
             "scenario": task.scenario,
@@ -1121,25 +1329,7 @@ def run_ab_benchmark(
             "stall_patience": task.stall_patience,
             "game_speed": task.game_speed,
         },
-        "results": rows,
-        "markdown_table": md_table,
-    }
-
-    if out_json is not None:
-        p = Path(out_json)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    if out_md is not None:
-        p = Path(out_md)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        header = (
-            f"# Factorio 2.1.25 A/B Comparison (`{task.name}`, `seed={task.seed}`)\n\n"
-            f"- **Goal**: {task.goal}\n"
-            f"- **Max Steps**: {task.max_steps}, **Game Speed**: {task.game_speed}x\n\n"
-        )
-        p.write_text(header + md_table + "\n", encoding="utf-8")
-
+    )
     return report
 
 
@@ -1162,7 +1352,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="freeplay_smelt",
         help="Benchmark task preset.",
     )
+    parser.add_argument(
+        "--tasks",
+        default=None,
+        help="Optional comma-separated list of task presets to run in a matrix (overrides --task).",
+    )
     parser.add_argument("--seed", type=int, default=12345, help="Fixed map generation seed.")
+    parser.add_argument(
+        "--seeds",
+        default=None,
+        help="Optional comma-separated list of map seeds to run in a matrix (overrides --seed).",
+    )
+    parser.add_argument(
+        "--parallel",
+        type=int,
+        default=1,
+        help="Number of concurrent episode workers via ThreadPoolExecutor (default: 1).",
+    )
     parser.add_argument(
         "--max-steps",
         type=int,
@@ -1247,6 +1453,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional shelf answer_reserve_tokens count when reserving answer tokens.",
     )
     parser.add_argument(
+        "--post-thinking-json",
+        default=None,
+        help="Optional JSON object for shelf post_thinking sampling overrides (e.g. '{\"presence_penalty\":0.0,\"temperature\":0.0}').",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="HTTP request timeout (seconds) for LLM / SystemOne calls.",
+    )
+    parser.add_argument(
         "--max-tool-turns",
         type=int,
         default=3,
@@ -1270,7 +1487,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out-json", default=None, help="Output path for JSON benchmark report.")
     parser.add_argument("--out-md", default=None, help="Output path for Markdown comparison table.")
     parser.add_argument("--save-trajectories-dir", default=None, help="Directory to save per-variant trajectories.")
+    parser.add_argument(
+        "--render-replays-dir",
+        default=None,
+        help="Optional directory to render thread-safe 2D HTML5 replays for each completed episode.",
+    )
+    parser.add_argument(
+        "--render-mp4",
+        action="store_true",
+        help="Also render H.264 MP4 replays alongside HTML5 replays when --render-replays-dir is set.",
+    )
     ns = parser.parse_args(argv)
+    if ns.parallel < 1:
+        parser.error("--parallel must be >= 1")
+    ns._max_steps_explicit = ns.max_steps is not None
     if ns.max_steps is None:
         ns.max_steps = TASK_DEFAULT_MAX_STEPS.get(ns.task, 25)
     return ns
@@ -1278,20 +1508,36 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    task = build_task_spec(
-        args.task,
-        seed=args.seed,
-        max_steps=args.max_steps,
-        stall_patience=args.stall_patience,
-        game_speed=args.game_speed,
-        target_plates=args.target_plates,
-        target_level=args.target_level,
+    task_names = (
+        [t.strip() for t in args.tasks.split(",") if t.strip()]
+        if args.tasks
+        else [args.task]
     )
+    seeds = (
+        [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+        if args.seeds
+        else [int(args.seed)]
+    )
+    max_steps_override = args.max_steps if getattr(args, "_max_steps_explicit", False) else None
+    tasks: list[BenchmarkTaskSpec] = [
+        build_task_spec(
+            tname,
+            seed=sd,
+            max_steps=max_steps_override,
+            stall_patience=args.stall_patience,
+            game_speed=args.game_speed,
+            target_plates=args.target_plates,
+            target_level=args.target_level,
+        )
+        for tname in task_names
+        for sd in seeds
+    ]
     enable_thinking: bool | None = None
     if args.enable_thinking == "true":
         enable_thinking = True
     elif args.enable_thinking == "false":
         enable_thinking = False
+    post_thinking = json.loads(args.post_thinking_json) if args.post_thinking_json else None
     policies = [p.strip() for p in args.policies.split(",") if p.strip()]
     formatters = [f.strip() for f in args.formatters.split(",") if f.strip()]
     memories = [m.strip() for m in args.memories.split(",") if m.strip()]
@@ -1331,19 +1577,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                             reasoning_close_mode=args.reasoning_close_mode,
                             reserve_answer_tokens=args.reserve_answer_tokens,
                             answer_reserve_tokens=args.answer_reserve_tokens,
+                            post_thinking=post_thinking,
                             candidate_constrained=bool(args.candidate_constrained),
                             max_tool_turns=args.max_tool_turns,
                             use_ai_coords=bool(args.use_ai_coords) or m == "ai_workspace",
+                            timeout=args.timeout,
                         )
                     )
 
-        report = run_ab_benchmark(
-            task,
-            variants,
-            save_trajectories_dir=args.save_trajectories_dir,
-            out_json=args.out_json,
-            out_md=args.out_md,
-        )
+        if len(tasks) == 1:
+            report = run_ab_benchmark(
+                tasks[0],
+                variants,
+                parallel=args.parallel,
+                save_trajectories_dir=args.save_trajectories_dir,
+                render_replays_dir=args.render_replays_dir,
+                render_mp4=bool(args.render_mp4),
+                out_json=args.out_json,
+                out_md=args.out_md,
+            )
+        else:
+            jobs = [(t, v) for t in tasks for v in variants]
+            report = run_parallel_benchmark(
+                jobs,
+                parallel=args.parallel,
+                save_trajectories_dir=args.save_trajectories_dir,
+                render_replays_dir=args.render_replays_dir,
+                render_mp4=bool(args.render_mp4),
+                out_json=args.out_json,
+                out_md=args.out_md,
+            )
         print(report["markdown_table"])
     finally:
         if mock_srv is not None:

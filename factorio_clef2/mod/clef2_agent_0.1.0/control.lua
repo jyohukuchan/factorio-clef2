@@ -138,7 +138,7 @@ end
 local bounds = {
   x = {-1000000, 1000000}, y = {-1000000, 1000000},
   radius = {0, 512}, search_radius = {0.01, 512}, chart_radius = {1, 512},
-  resource_radius = {0, 512}, entity_radius = {0, 512},
+  resource_radius = {0, 512}, entity_radius = {0, 512}, water_radius = {0, 512},
   default_resource_radius = {0, 512}, default_entity_radius = {0, 512},
   game_speed = {0.01, 100}, max_entities = {0, 10000, true},
   unit_number = {1, 4294967295, true}, count = {1, 1000000, true},
@@ -156,7 +156,7 @@ local function validate(req)
                          "technology", "inventory_type", "filter", "starting_items"}) do
     if req[key] ~= nil and type(req[key]) ~= "string" then return "invalid_" .. key end
   end
-  for _, key in ipairs({"pause_when_idle", "find_non_colliding", "auto_init"}) do
+  for _, key in ipairs({"pause_when_idle", "find_non_colliding", "auto_init", "avoid_self_collision"}) do
     if req[key] ~= nil and type(req[key]) ~= "boolean" then return "invalid_" .. key end
   end
 end

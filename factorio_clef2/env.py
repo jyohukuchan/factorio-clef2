@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from typing import Any
 from .rcon_client import FactorioRconClient, RconError
 
 DEFAULT_MOD_SRC = Path(__file__).resolve().parent / "mod" / "clef2_agent_0.1.0"
+_SERVER_START_LOCK = threading.Lock()
 
 
 def resolve_factorio_bin() -> Path:
@@ -338,11 +340,12 @@ class FactorioEnv:
                 args = ["--start-server-load-scenario", scenario]
             else:
                 raise ValueError(f"Unsupported mode: {self.config.mode!r}")
-            # Serialize port selection through the bind across harness processes.
+            # Serialize port selection through the bind across threads and harness processes.
             # The read-only lock file is shared even when work_root differs.
-            with Path(__file__).open("rb") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                return self._start_server(run_dir, args)
+            with _SERVER_START_LOCK:
+                with Path(__file__).open("rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    return self._start_server(run_dir, args)
         except BaseException:
             self.close()
             raise

@@ -269,6 +269,13 @@ def check_grid_overlap(
     for p in placements:
         name = str(p.get("name", ""))
         default_w, default_h = ENTITIES.get(name, {}).get("size", (1, 1))
+        if "w" not in p and "h" not in p and p.get("direction") is not None:
+            try:
+                ndir = _normalize_cardinal_direction(p["direction"])
+                if ndir in ("east", "west"):
+                    default_w, default_h = default_h, default_w
+            except ValueError:
+                pass
         w = float(p.get("w", default_w))
         h = float(p.get("h", default_h))
         cx, cy = float(p["x"]), float(p["y"])
@@ -513,6 +520,65 @@ def steam_power_layout(
         "small-electric-pole": {"x": round(px + 4.0, 2), "y": round(py - 4.0, 2), "direction": "north"},
         "lab": {"x": round(px + 4.0, 2), "y": round(py - 6.0, 2), "direction": "north"},
     }
+
+
+def offshore_pump_output_tile(
+    pump_x: float,
+    pump_y: float,
+    pump_direction: Any,
+) -> tuple[float, float]:
+    """Return the exact land tile center receiving water output from an offshore-pump.
+
+    In Factorio 2.1, an offshore-pump's `direction` faces the water shoreline, so its
+    water pipe connection exits on the opposite cardinal side (1 tile inland).
+    """
+    d = _normalize_cardinal_direction(pump_direction)
+    ux, uy = DIRECTION_VECTORS[d]
+    return (round(float(pump_x) - ux * 1.0, 2), round(float(pump_y) - uy * 1.0, 2))
+
+
+def steam_power_piped_layout(
+    pump_x: float,
+    pump_y: float,
+    pump_direction: Any,
+    *,
+    pipe_run: int = 0,
+) -> dict[str, Any]:
+    """Compute exact Factorio 2.1.25 coordinates for pump -> [pipes] -> boiler -> steam-engine -> pole + lab.
+
+    Generalizes `steam_power_layout` with `pipe_run >= 0` straight `pipe` tiles between the
+    `offshore-pump` output and the `boiler` water port (useful when the shoreline curves).
+    When `pipe_run == 0`, returns the exact same flush positions as `steam_power_layout` with `pipes=[]`.
+    """
+    n_pipes = int(pipe_run)
+    if n_pipes < 0:
+        raise ValueError("pipe_run must be non-negative")
+    d = _normalize_cardinal_direction(pump_direction)
+    # Inland unit vector is opposite to pump_direction (which points into water).
+    ux, uy = DIRECTION_VECTORS[d]
+    ix, iy = -ux, -uy
+    base = steam_power_layout(pump_x, pump_y, d)
+    pipes: list[dict[str, Any]] = []
+    for step in range(1, n_pipes + 1):
+        pipes.append(
+            {
+                "x": round(float(pump_x) + ix * float(step), 2),
+                "y": round(float(pump_y) + iy * float(step), 2),
+                "direction": "north",
+            }
+        )
+    shift_x = ix * float(n_pipes)
+    shift_y = iy * float(n_pipes)
+    out: dict[str, Any] = {
+        "offshore-pump": dict(base["offshore-pump"]),
+        "pipes": pipes,
+    }
+    for key in ("boiler", "steam-engine", "small-electric-pole", "lab"):
+        spec = dict(base[key])
+        spec["x"] = round(float(spec["x"]) + shift_x, 2)
+        spec["y"] = round(float(spec["y"]) + shift_y, 2)
+        out[key] = spec
+    return out
 
 
 def boiler_steam_engine_center(

@@ -256,6 +256,38 @@ local function summarize_entity_inventories(e)
   return nil
 end
 
+local FLUID_DIAG_TYPES = {
+  ["offshore-pump"] = true,
+  ["boiler"] = true,
+  ["generator"] = true,
+  ["pipe"] = true,
+  ["pipe-to-ground"] = true,
+  ["storage-tank"] = true
+}
+
+local function summarize_entity_fluids(e)
+  local ok_fc, fc = pcall(function() return e.fluids_count end)
+  if not ok_fc or not fc or fc <= 0 then
+    return nil
+  end
+  local fluids = {}
+  for i = 1, fc do
+    local ok_f, fl = pcall(function() return e.get_fluid(i) end)
+    if ok_f and fl and fl.name and (fl.amount or 0) > 0 then
+      local amt = round2(fl.amount)
+      local temp = fl.temperature ~= nil and round2(fl.temperature) or nil
+      local cur = fluids[fl.name]
+      if cur then
+        cur.amount = round2(cur.amount + amt)
+        if temp ~= nil then cur.temperature = temp end
+      else
+        fluids[fl.name] = {amount = amt, temperature = temp}
+      end
+    end
+  end
+  return fluids
+end
+
 local function get_entity_recipe_name(e)
   if e.type == "assembling-machine" or e.type == "furnace" then
     local ok, recipe = pcall(function() return e.get_recipe() end)
@@ -346,12 +378,39 @@ function obs.collect_nearby_entities(surface, force, origin, radius, agent_unit_
         entry.mining_target = mt.name
       end
     end
+    if FLUID_DIAG_TYPES[e.type] then
+      local fluids = summarize_entity_fluids(e)
+      if fluids ~= nil then
+        entry.fluids = fluids
+      end
+    end
     if e.type == "generator" or e.type == "lab" or e.type == "electric-pole"
-      or e.type == "assembling-machine" or e.type == "inserter"
+      or e.type == "assembling-machine" or e.type == "inserter" or e.type == "mining-drill"
     then
       local ok_net, net_id = pcall(function() return e.electric_network_id end)
-      if ok_net and net_id ~= nil then
+      local has_net = (ok_net and net_id ~= nil)
+      if has_net then
         entry.electric_network_id = net_id
+      end
+      if e.type == "generator" then
+        entry.electric_connected = has_net
+        local ok_eg, eg = pcall(function() return e.energy_generated_last_tick end)
+        if ok_eg and eg ~= nil then
+          entry.power_output_kw = round2((eg or 0) * 60.0 / 1000.0)
+        end
+        local ok_mp, mp = pcall(function() return e.prototype.get_max_power_output() end)
+        if ok_mp and mp and mp > 0 then
+          entry.max_power_output_kw = round2(mp * 60.0 / 1000.0)
+        end
+      elseif e.type == "electric-pole" then
+        entry.electric_connected = has_net
+      else
+        local ok_es, is_elec = pcall(function()
+          return e.prototype.electric_energy_source_prototype ~= nil
+        end)
+        if ok_es and is_elec then
+          entry.electric_connected = has_net
+        end
       end
     end
     items[#items + 1] = entry
@@ -730,7 +789,7 @@ function obs.collect_tech_tree(force, prod_stats, max_entries)
   return entries, available_techs
 end
 
-function obs.collect_nearby_water(surface, force, origin, radius)
+local function scan_water_at_radius(surface, force, origin, radius)
   local tiles = surface.find_tiles_filtered{
     position = origin,
     radius = radius,
@@ -758,7 +817,7 @@ function obs.collect_nearby_water(surface, force, origin, radius)
   end
 
   -- Gather candidate land tiles adjacent to water near the closest shoreline, then verify manual pump buildability.
-  local max_check_d = math.sqrt(best_d2) + 18.0
+  local max_check_d = math.sqrt(best_d2) + 20.0
   local max_check_d2 = max_check_d * max_check_d
   local land_seen = {}
   local land_candidates = {}
@@ -796,7 +855,7 @@ function obs.collect_nearby_water(surface, force, origin, radius)
   local spots = {}
   local checked = 0
   for _, lc in ipairs(land_candidates) do
-    if #spots >= 4 or checked >= 64 then break end
+    if #spots >= 4 or checked >= 96 then break end
     checked = checked + 1
     for _, dir in ipairs(CARDINAL_DIRS) do
       local ok_place = surface.can_place_entity{
@@ -822,8 +881,38 @@ function obs.collect_nearby_water(surface, force, origin, radius)
     nearest = {x = round2(best_x), y = round2(best_y)},
     distance = round2(math.sqrt(best_d2)),
     tile_count = #tiles,
+    search_radius = radius,
     shoreline_spots = spots
   }
+end
+
+function obs.collect_nearby_water(surface, force, origin, radius)
+  -- Progressive scan within the generated/explored map: fast local check (<=64) first,
+  -- expanding up to `radius` (default 128, and up to 160 if still unseen) so moving to
+  -- distant ore patches does not lose explored shoreline candidates.
+  local max_r = tonumber(radius) or 128
+  if max_r <= 0 then
+    return nil
+  end
+  local radii = {}
+  if max_r > 64 then
+    radii[#radii + 1] = 64
+  end
+  radii[#radii + 1] = max_r
+  if max_r >= 96 and max_r < 160 then
+    radii[#radii + 1] = 160
+  end
+  local fallback = nil
+  for _, r in ipairs(radii) do
+    local res = scan_water_at_radius(surface, force, origin, r)
+    if res then
+      if #(res.shoreline_spots or {}) > 0 then
+        return res
+      end
+      fallback = fallback or res
+    end
+  end
+  return fallback
 end
 
 function obs.collect_nearby_wood(surface, origin, radius)
@@ -928,7 +1017,15 @@ function obs.build_state(params)
 
   local prod_stats = obs.collect_production_stats(force, surface)
   local tech_tree, available_technologies = obs.collect_tech_tree(force, prod_stats, 10)
-  local nearby_water = obs.collect_nearby_water(surface, force, origin, res_radius)
+  local water_radius = tonumber(params.water_radius)
+  if not water_radius then
+    if params.resource_radius ~= nil then
+      water_radius = res_radius
+    else
+      water_radius = math.max(res_radius, 128)
+    end
+  end
+  local nearby_water = obs.collect_nearby_water(surface, force, origin, water_radius)
   local nearby_wood = obs.collect_nearby_wood(surface, origin, res_radius)
 
   local state = {

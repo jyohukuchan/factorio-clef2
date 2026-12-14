@@ -19,6 +19,7 @@ from .factorio_recipes import (
     boiler_steam_engine_center,
     inserter_direction_for_transfer,
     is_drill_feeding_furnace,
+    offshore_pump_output_tile,
     red_science_auto_layout,
     steam_power_layout,
 )
@@ -1049,6 +1050,17 @@ class CandidateActionGenerator:
                         except ValueError:
                             continue
                         bspec = layout["boiler"]
+                        already_placed = any(
+                            isinstance(b.get("position"), Mapping)
+                            and math.hypot(
+                                float(b["position"].get("x", 1e9)) - bspec["x"],
+                                float(b["position"].get("y", 1e9)) - bspec["y"],
+                            )
+                            <= 1.5
+                            for b in boilers
+                        )
+                        if already_placed:
+                            continue
                         bdist = math.hypot(bspec["x"] - ax, bspec["y"] - ay)
                         if bdist <= build_dist:
                             out.append(
@@ -1075,11 +1087,26 @@ class CandidateActionGenerator:
                             ex, ey, edir = boiler_steam_engine_center(float(bpos["x"]), float(bpos["y"]), bdir)
                         except ValueError:
                             continue
+                        already_placed = any(
+                            isinstance(en.get("position"), Mapping)
+                            and math.hypot(
+                                float(en["position"].get("x", 1e9)) - ex,
+                                float(en["position"].get("y", 1e9)) - ey,
+                            )
+                            <= 2.0
+                            for en in engines
+                        )
+                        if already_placed:
+                            continue
                         edist = math.hypot(ex - ax, ey - ay)
                         if edist <= build_dist:
+                            b_fluids = boiler.get("fluids")
+                            water_tag = ""
+                            if isinstance(b_fluids, Mapping):
+                                water_tag = " [HAS_WATER]" if "water" in b_fluids else " [NO_WATER]"
                             out.append(
                                 (
-                                    f"place_entity steam-engine aligned to boiler #{boiler.get('unit_number')} "
+                                    f"place_entity steam-engine aligned to boiler #{boiler.get('unit_number')}{water_tag} "
                                     f"(x={ex}, y={ey}, dir={edir}, dist={_round2(edist)})",
                                     {
                                         "cmd": "place_entity",
@@ -1087,6 +1114,32 @@ class CandidateActionGenerator:
                                         "x": ex,
                                         "y": ey,
                                         "direction": edir,
+                                        "find_non_colliding": False,
+                                    },
+                                )
+                            )
+                elif item_name == "pipe" and pumps:
+                    for pump in pumps[:2]:
+                        ppos = pump.get("position")
+                        if not isinstance(ppos, Mapping) or "x" not in ppos or "y" not in ppos:
+                            continue
+                        pdir = str(pump.get("direction") or "west").lower()
+                        try:
+                            ox, oy = offshore_pump_output_tile(float(ppos["x"]), float(ppos["y"]), pdir)
+                        except ValueError:
+                            continue
+                        odist = math.hypot(ox - ax, oy - ay)
+                        if odist <= build_dist:
+                            out.append(
+                                (
+                                    f"place_entity pipe at offshore-pump #{pump.get('unit_number')} water output "
+                                    f"(x={ox}, y={oy}, dist={_round2(odist)})",
+                                    {
+                                        "cmd": "place_entity",
+                                        "item": "pipe",
+                                        "x": ox,
+                                        "y": oy,
+                                        "direction": "north",
                                         "find_non_colliding": False,
                                     },
                                 )
@@ -1127,29 +1180,41 @@ class CandidateActionGenerator:
                             except ValueError:
                                 pass
                     if not placed_pole_hint and engines and labs:
-                        epos = engines[0].get("position") or {}
-                        lpos = labs[0].get("position") or {}
-                        if "x" in epos and "y" in epos and "x" in lpos and "y" in lpos:
-                            mx = _round2((float(epos["x"]) + float(lpos["x"])) / 2.0)
-                            my = _round2((float(epos["y"]) + float(lpos["y"])) / 2.0)
-                            mdist = math.hypot(mx - ax, my - ay)
-                            if mdist <= build_dist:
-                                out.append(
-                                    (
-                                        f"place_entity small-electric-pole connecting steam-engine and lab "
-                                        f"(x={mx}, y={my}, dist={_round2(mdist)})",
-                                        {
-                                            "cmd": "place_entity",
-                                            "item": "small-electric-pole",
-                                            "x": mx,
-                                            "y": my,
-                                            "direction": "north",
-                                            "find_non_colliding": True,
-                                            "search_radius": 3,
-                                        },
+                        eng_nets = {
+                            en.get("electric_network_id")
+                            for en in engines
+                            if en.get("electric_network_id") is not None
+                        }
+                        lab_nets = {
+                            lb.get("electric_network_id")
+                            for lb in labs
+                            if lb.get("electric_network_id") is not None
+                        }
+                        already_linked = bool(eng_nets and lab_nets and (eng_nets & lab_nets))
+                        if not already_linked:
+                            epos = engines[0].get("position") or {}
+                            lpos = labs[0].get("position") or {}
+                            if "x" in epos and "y" in epos and "x" in lpos and "y" in lpos:
+                                mx = _round2((float(epos["x"]) + float(lpos["x"])) / 2.0)
+                                my = _round2((float(epos["y"]) + float(lpos["y"])) / 2.0)
+                                mdist = math.hypot(mx - ax, my - ay)
+                                if mdist <= build_dist:
+                                    out.append(
+                                        (
+                                            f"place_entity small-electric-pole connecting steam-engine and lab "
+                                            f"(x={mx}, y={my}, dist={_round2(mdist)})",
+                                            {
+                                                "cmd": "place_entity",
+                                                "item": "small-electric-pole",
+                                                "x": mx,
+                                                "y": my,
+                                                "direction": "north",
+                                                "find_non_colliding": True,
+                                                "search_radius": 3,
+                                            },
+                                        )
                                     )
-                                )
-                                placed_pole_hint = True
+                                    placed_pole_hint = True
                     if not placed_pole_hint and pumps:
                         ppos = pumps[0].get("position") or {}
                         if "x" in ppos and "y" in ppos:
@@ -1807,8 +1872,14 @@ class CandidateActionGenerator:
                     if added_patches >= 4:
                         break
 
-        # 3b. If carrying an offshore-pump and nearest shoreline spot is outside build_dist, offer walk_to shoreline
-        if inv.get("offshore-pump", 0) > 0 and nearby_water:
+        # 3b. If carrying steam-power water entities and nearest shoreline spot is outside build_dist,
+        # offer walk_to shoreline (always for offshore-pump; also for boiler/steam-engine when no pump is nearby).
+        has_nearby_pump = any(str(e.get("name") or "") == "offshore-pump" for e in entities)
+        carrying_pump = inv.get("offshore-pump", 0) > 0
+        carrying_steam_without_pump = (not has_nearby_pump) and (
+            inv.get("boiler", 0) > 0 or inv.get("steam-engine", 0) > 0
+        )
+        if (carrying_pump or carrying_steam_without_pump) and nearby_water:
             spots = nearby_water.get("shoreline_spots") or []
             target_spot = spots[0] if spots and isinstance(spots[0], Mapping) else nearby_water.get("nearest")
             if isinstance(target_spot, Mapping) and "x" in target_spot and "y" in target_spot:
@@ -1825,9 +1896,10 @@ class CandidateActionGenerator:
                 )
                 if wdist > max(1.0, build_dist - 1.5):
                     walk_max_ticks = max(1800, min(3600, int(wdist * 20)))
+                    purpose_w = "place offshore-pump" if carrying_pump else "build steam power by water"
                     out.append(
                         (
-                            f"walk_to: Walk to water shoreline to place offshore-pump (x={tx}, y={ty}, dist={wdist})",
+                            f"walk_to: Walk to water shoreline to {purpose_w} (x={tx}, y={ty}, dist={wdist})",
                             {
                                 "cmd": "walk_to",
                                 "x": tx,

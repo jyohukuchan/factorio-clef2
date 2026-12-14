@@ -41,8 +41,8 @@ flowchart LR
 | **Tier 2** | `freeplay_drill_strict` | 鉄鉱床上に採掘機を設置・燃料投入・稼働 | **PASS**（27 st / 38,551 out / 0.0% err） | **PASS**（29 st / **18,470 out** / 0.0% err） | 全バリアント 100% PASS・AI 自身が `coords.json` で遠方帰還 |
 | **Tier 3** | `freeplay_auto_smelt_chain` | 採掘機→隣接炉へ直接搬入する自動製錬チェーン | **PASS**（49 st / 112,679 out / 6.1% err） | **PASS**（**33 st / 30,783 out / 0.0% err**） | Hybrid が単独思考比で **出力 tok -72.7%・実時間 -67.8%・エラー 0%** |
 | **Tier 4** | `freeplay_red_science` | 採掘機稼働＋3段階トリガー技術解放＋`lab`＋赤サイエンスパック×2 | **PASS**（**32 st / 17 ms / 66,866 out / 3.1% err**） | **PASS**（**55 st / 16 ms / 84,906 out / 5.5% err**） | **両系統 100% PASS**・`mining_target_obstructed` **0 件完治**・全 3 トリガー技術解放 |
-| **Tier 5** | `freeplay_steam_lab` | 蒸気発電設備一式＋研究所通電＋`automation` 研究進行 | 21 ms 到達（全 3 技術解放・発電/研究所設置・赤パック×8投入・研究開始） | 20 ms 到達（`offshore-pump` 稼働・研究開始・出力 tok **-29.5%**・実時間 **-26.6%**） | 全設備クラフト・設置・赤パック投入・研究開始まで到達（水辺流体接続が次課題） |
-| **Tier 6** | `freeplay_red_science_auto` | 蒸気発電＋通電 `assembling-machine-1`（赤パック自動生産）＋インサータ供給＋研究進行 | ハーネス・幾何計算・終了判定・テスト完備（実機計測はリモート GPU 障害により保留） | ハーネス・幾何計算・終了判定・テスト完備（実機計測はリモート GPU 障害により保留） | `red_science_auto_layout`・`inserter_direction_for_transfer`・無進捗 Stall 早期終了を導入 |
+| **Tier 5** | `freeplay_steam_lab` | 蒸気発電設備一式＋研究所通電＋`automation` 研究進行 | **PASS**（`seed=99999`: **68 st / 21 ms / 0.0% err**、`seed=12345`: 21 ms 到達） | 20 ms 到達（`seed=12345`: `offshore-pump` 稼働・研究開始・出力 tok **-29.5%**） | 自己衝突自動退避（Step 43 `steam-engine` 6t 回避）＋流体/電力診断観測＋遠方水辺探索により **Tier 5 初完全 PASS** |
+| **Tier 6** | `freeplay_red_science_auto` | 蒸気発電＋通電 `assembling-machine-1`（赤パック自動生産）＋インサータ供給＋研究進行 | **PASS**（`seed=99999`: **131 st / 28 ms / 0.0% err**、`seed=12345`: 22 ms 到達） | ハーネス・幾何計算・終了判定・テスト完備 | `automation` 完遂→通電組立機＋インサータ→研究所自動供給→`logistics` 47% 到達で **Tier 6 初完全 PASS**（`--parallel 4` 1 GPU 同時計測） |
 
 ---
 
@@ -55,6 +55,8 @@ flowchart LR
 - [`tier3_freeplay_auto_smelt_chain_seed12345_hybrid_v3.html`](examples/replays/tier3_freeplay_auto_smelt_chain_seed12345_hybrid_v3.html) — Tier 3 採掘機→炉 自動製錬チェーン（Hybrid v3 PASS・33 steps・エラー 0%）
 - [`tier4_freeplay_red_science_seed12345_qwen4.html`](examples/replays/tier4_freeplay_red_science_seed12345_qwen4.html) — Tier 4 赤サイエンスパック（Qwen4 単独 PASS・32 steps・全 3 トリガー技術解放）
 - [`tier4_freeplay_red_science_seed12345_hybrid_v3.html`](examples/replays/tier4_freeplay_red_science_seed12345_hybrid_v3.html) — Tier 4 赤サイエンスパック（Hybrid v3 PASS・55 steps・`mining_target_obstructed` 0 件）
+- [`tier5_freeplay_steam_lab_seed99999_qwen4.html`](examples/replays/tier5_freeplay_steam_lab_seed99999_qwen4.html) — Tier 5 蒸気発電＋研究所通電（Qwen4 単独 PASS・68 steps・エラー 0%・自己衝突自動退避作動）
+- [`tier6_freeplay_red_science_auto_seed99999_qwen4.html`](examples/replays/tier6_freeplay_red_science_auto_seed99999_qwen4.html) — Tier 6 赤パック自動生産ライン＋研究進行（Qwen4 単独 PASS・131 steps・28 マイルストーン・エラー 0%）
 
 ---
 
@@ -91,7 +93,7 @@ pip install -e ".[dev]"
 # ユニットテストのみ（Factorio バイナリ不要・CPU のみ）
 pytest -q
 
-# Factorio 2.1 Headless 実機 E2E を含む全 76 テスト実行
+# Factorio 2.1 Headless 実機 E2E を含む全 81 テスト実行
 FACTORIO_BIN=/path/to/factorio/bin/x64/factorio pytest -q
 ```
 
@@ -105,10 +107,22 @@ python -m factorio_clef2.ab_bench \
   --policies clef2_system1,clef2_hybrid --mock-server \
   --save-trajectories-dir ./out/trajs
 
+# 複数タスク・シードを共有推論サーバー（Continuous Batching）へ並列投入（--parallel N）
+FACTORIO_BIN=/path/to/factorio/bin/x64/factorio \
+SHELF_OPENAI_URL=http://127.0.0.1:8000 \
+python -m factorio_clef2.ab_bench \
+  --tasks freeplay_steam_lab,freeplay_red_science_auto \
+  --seeds 12345,99999 --parallel 4 --game-speed 4.0 \
+  --policies openai_chat --formatters diff_and_grid --memories ai_workspace \
+  --candidate-constrained --enable-thinking true --presence-penalty 0.5 \
+  --reasoning-close-mode soft --reserve-answer-tokens --answer-reserve-tokens 256 \
+  --max-tokens 2048 --max-candidates 24 \
+  --save-trajectories-dir ./out/trajs --render-replays-dir ./out/replays
+
 # 記録した trajectory.json から 2D HTML5 リプレイ（および任意で MP4）を生成
 python -m factorio_clef2.replay_renderer \
   ./out/trajs/clef2_hybrid.json \
-  --out-html ./out/replay.html
+  --html ./out/replay.html
 ```
 
 ---

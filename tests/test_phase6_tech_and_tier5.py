@@ -388,7 +388,8 @@ def test_e2e_phase6_obs_tech_tree_water_wood_and_collision_details() -> None:
         st, info = env.step({"cmd": "craft", "recipe": "stone-furnace", "count": 1, "max_ticks": 600})
         assert info["action_result"]["ok"] is True
         pos = st["agent"]["position"]
-        # Try placing directly on top of the character with find_non_colliding=False -> must fail with blocker info
+        # Try placing directly on top of the character with find_non_colliding=False & avoid_self_collision=False
+        # -> must fail with structured blocker diagnostics
         st, info = env.step(
             {
                 "cmd": "place_entity",
@@ -397,6 +398,7 @@ def test_e2e_phase6_obs_tech_tree_water_wood_and_collision_details() -> None:
                 "y": round(pos["y"], 2),
                 "direction": "north",
                 "find_non_colliding": False,
+                "avoid_self_collision": False,
             }
         )
         res = info["action_result"]

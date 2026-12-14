@@ -330,6 +330,217 @@ end
 
 -- === Synchronous (instant within-reach) actions ===
 
+local STEP_ASIDE_DIRS = {
+  {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+  {1, 1}, {1, -1}, {-1, 1}, {-1, -1}
+}
+
+local function entity_rotated_collision_box(proto, pos, dir)
+  local cb = proto.collision_box
+  local x1 = cb.left_top.x
+  local y1 = cb.left_top.y
+  local x2 = cb.right_bottom.x
+  local y2 = cb.right_bottom.y
+  if dir == defines.direction.east or dir == defines.direction.west then
+    x1, y1, x2, y2 = y1, x1, y2, x2
+  end
+  return pos.x + x1, pos.y + y1, pos.x + x2, pos.y + y2
+end
+
+local function boxes_overlap(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)
+  return ax1 < bx2 and ax2 > bx1 and ay1 < by2 and ay2 > by1
+end
+
+local function collect_place_blockers(surface, req_pos)
+  local blockers = {}
+  local ok_blk, found_blk = pcall(function()
+    return surface.find_entities_filtered{
+      position = req_pos,
+      radius = 2.0
+    }
+  end)
+  if ok_blk and found_blk then
+    for _, be in ipairs(found_blk) do
+      if be.valid and be.type ~= "resource" and #blockers < 4 then
+        local tag = be.name
+        if be.unit_number then
+          tag = tag .. "#" .. tostring(be.unit_number)
+        end
+        blockers[#blockers + 1] = tag
+      end
+    end
+  end
+  local tile_name = nil
+  local ok_t, tile = pcall(function()
+    return surface.get_tile(math.floor(req_pos.x), math.floor(req_pos.y))
+  end)
+  if ok_t and tile and tile.valid then
+    tile_name = tile.name
+  end
+  return blockers, tile_name
+end
+
+local function is_blocked_only_by_character(surface, char, place_proto, req_pos, dir)
+  -- 1. Ghost placement ignores the character while still rejecting other buildings & invalid tiles.
+  local ok_ghost = surface.can_place_entity{
+    name = place_proto.name,
+    position = req_pos,
+    direction = dir,
+    force = char.force,
+    build_check_type = defines.build_check_type.manual_ghost
+  }
+  if not ok_ghost then
+    return false
+  end
+
+  local ex1, ey1, ex2, ey2 = entity_rotated_collision_box(place_proto, req_pos, dir)
+  local cbb = char.bounding_box
+  -- 2. Character must actually overlap (or touch within grid-snap margin) the target footprint.
+  local snap_pad = 0.55
+  if not boxes_overlap(
+    ex1 - snap_pad, ey1 - snap_pad, ex2 + snap_pad, ey2 + snap_pad,
+    cbb.left_top.x, cbb.left_top.y, cbb.right_bottom.x, cbb.right_bottom.y
+  ) then
+    return false
+  end
+
+  -- 3. Reject if any non-character solid obstacle (e.g. tree, rock, other structure) overlaps the interior.
+  local shrink = 0.05
+  local sx1 = math.min(ex1 + shrink, (ex1 + ex2) * 0.5)
+  local sy1 = math.min(ey1 + shrink, (ey1 + ey2) * 0.5)
+  local sx2 = math.max(ex2 - shrink, (ex1 + ex2) * 0.5)
+  local sy2 = math.max(ey2 - shrink, (ey1 + ey2) * 0.5)
+  local overlapping = surface.find_entities_filtered{
+    area = {{sx1, sy1}, {sx2, sy2}}
+  }
+  for _, other in ipairs(overlapping) do
+    if other and other.valid and other ~= char and not NON_OBSTRUCTING_MINING_TYPES[other.type] then
+      return false
+    end
+  end
+  return true
+end
+
+local function find_step_aside_target(surface, char, place_proto, req_pos, dir)
+  local ex1, ey1, ex2, ey2 = entity_rotated_collision_box(place_proto, req_pos, dir)
+  local clear_pad = 0.65
+  local cp = char.position
+  local best_pos = nil
+  local best_d2 = math.huge
+
+  for _, r in ipairs({1.0, 1.5, 2.0, 2.5, 3.0}) do
+    for _, dvec in ipairs(STEP_ASIDE_DIRS) do
+      local norm = (dvec[1] ~= 0 and dvec[2] ~= 0) and 0.70710678 or 1.0
+      local tx = cp.x + dvec[1] * norm * r
+      local ty = cp.y + dvec[2] * norm * r
+      local cand = {x = tx, y = ty}
+      local outside_entity = not (
+        tx >= ex1 - clear_pad and tx <= ex2 + clear_pad
+        and ty >= ey1 - clear_pad and ty <= ey2 + clear_pad
+      )
+      if outside_entity and dist_xy(cand, req_pos) <= char.build_distance - 0.35 then
+        local walkable = surface.can_place_entity{
+          name = "character",
+          position = cand,
+          force = char.force
+        }
+        if walkable then
+          local d2 = (tx - cp.x) * (tx - cp.x) + (ty - cp.y) * (ty - cp.y)
+          if d2 < best_d2 then
+            best_d2 = d2
+            best_pos = cand
+          end
+        end
+      end
+    end
+    if best_pos then
+      return best_pos
+    end
+  end
+  return nil
+end
+
+local function execute_place_now(char, item_name, entity_name, final_pos, dir, extra_details)
+  local surface = char.surface
+  local inv = char.get_main_inventory()
+  if not inv or inv.get_item_count(item_name) < 1 then
+    return false, "missing_item_in_inventory", {
+      item = item_name,
+      have = inv and inv.get_item_count(item_name) or 0
+    }
+  end
+
+  local dist = dist_xy(char.position, final_pos)
+  if dist > char.build_distance then
+    return false, "out_of_reach", {
+      distance = obs.round2(dist),
+      build_distance = char.build_distance,
+      position = {x = obs.round2(final_pos.x), y = obs.round2(final_pos.y)}
+    }
+  end
+
+  local stack = inv.find_item_stack(item_name)
+  if not stack or not stack.valid_for_read then
+    return false, "inventory_remove_failed", {item = item_name}
+  end
+
+  -- Leave the original stack intact until the engine has both placed and
+  -- snapped the entity. A rounded position may cross the build-distance edge.
+  local health = stack.health
+  local built, created = pcall(function() return surface.create_entity{
+    name = entity_name,
+    quality = stack.quality.name,
+    position = final_pos,
+    direction = dir,
+    force = char.force,
+    raise_built = true
+  } end)
+  if not built or not created or not created.valid then
+    return false, "create_entity_failed", {
+      entity = entity_name,
+      position = {x = obs.round2(final_pos.x), y = obs.round2(final_pos.y)}
+    }
+  end
+
+  if dist_xy(char.position, created.position) > char.build_distance then
+    created.destroy{raise_destroy = true}
+    return false, "out_of_reach", {}
+  end
+  stack.count = stack.count - 1
+  if health < 1 and created.health then created.health = created.max_health * health end
+
+  local details = {
+    unit_number = created.unit_number,
+    name = created.name,
+    position = {x = obs.round2(created.position.x), y = obs.round2(created.position.y)},
+    direction = obs.DIR_NAMES[created.direction] or tostring(created.direction)
+  }
+  if extra_details then
+    for k, v in pairs(extra_details) do
+      details[k] = v
+    end
+  end
+  if created.type == "mining-drill" or created.type == "inserter" then
+    local ok_dp, dp = pcall(function() return created.drop_position end)
+    if ok_dp and dp and dp.x ~= nil and dp.y ~= nil then
+      details.drop_position = {x = obs.round2(dp.x), y = obs.round2(dp.y)}
+    end
+  end
+  if created.type == "inserter" then
+    local ok_pp, pp = pcall(function() return created.pickup_position end)
+    if ok_pp and pp and pp.x ~= nil and pp.y ~= nil then
+      details.pickup_position = {x = obs.round2(pp.x), y = obs.round2(pp.y)}
+    end
+  end
+  if created.type == "mining-drill" then
+    local ok_mt, mt = pcall(function() return created.mining_target end)
+    if ok_mt and mt and mt.valid and mt.name then
+      details.mining_target = mt.name
+    end
+  end
+  return true, nil, details
+end
+
 function actions.place_entity(char, params)
   local item_name = params.item or params.name
   if not item_name or not prototypes.item[item_name] then
@@ -366,6 +577,8 @@ function actions.place_entity(char, params)
   local final_pos = req_pos
   local find_nc = params.find_non_colliding
   if find_nc == nil then find_nc = true end
+  local avoid_self = params.avoid_self_collision
+  if avoid_self == nil then avoid_self = true end
   local search_radius = tonumber(params.search_radius) or 8
 
   local can_place = surface.can_place_entity{
@@ -376,9 +589,38 @@ function actions.place_entity(char, params)
     build_check_type = defines.build_check_type.manual
   }
 
+  -- Non-cheating self-collision step-aside: if ONLY the player character overlaps
+  -- the exact requested footprint (no other structures/trees/invalid tiles), walk 1-2 tiles
+  -- off the footprint via on_tick walking and place at the requested coordinate.
+  if (not can_place) and avoid_self and (not find_nc)
+    and dist_xy(char.position, req_pos) <= char.build_distance
+    and is_blocked_only_by_character(surface, char, place_proto, req_pos, dir)
+  then
+    local step_pos = find_step_aside_target(surface, char, place_proto, req_pos, dir)
+    if step_pos then
+      return begin_async_action({
+        type = "place_entity",
+        item_name = item_name,
+        entity_name = entity_name,
+        req_pos = req_pos,
+        dir = dir,
+        step_pos = step_pos,
+        start_pos = {x = char.position.x, y = char.position.y},
+        max_ticks = 120,
+        walk_state = {
+          last_check_tick = game.tick,
+          last_check_pos = {x = char.position.x, y = char.position.y},
+          stuck_count = 0,
+          avoid_step = 1,
+          avoid_until_tick = 0
+        }
+      })
+    end
+  end
+
   if not can_place and find_nc then
     local alt = surface.find_non_colliding_position(entity_name, req_pos, search_radius, 0.5, true)
-    if alt and surface.can_place_entity{
+    if alt and dist_xy(char.position, alt) <= char.build_distance and surface.can_place_entity{
       name = entity_name,
       position = alt,
       direction = dir,
@@ -390,32 +632,34 @@ function actions.place_entity(char, params)
     end
   end
 
+  if (not can_place) and avoid_self and find_nc
+    and dist_xy(char.position, req_pos) <= char.build_distance
+    and is_blocked_only_by_character(surface, char, place_proto, req_pos, dir)
+  then
+    local step_pos = find_step_aside_target(surface, char, place_proto, req_pos, dir)
+    if step_pos then
+      return begin_async_action({
+        type = "place_entity",
+        item_name = item_name,
+        entity_name = entity_name,
+        req_pos = req_pos,
+        dir = dir,
+        step_pos = step_pos,
+        start_pos = {x = char.position.x, y = char.position.y},
+        max_ticks = 120,
+        walk_state = {
+          last_check_tick = game.tick,
+          last_check_pos = {x = char.position.x, y = char.position.y},
+          stuck_count = 0,
+          avoid_step = 1,
+          avoid_until_tick = 0
+        }
+      })
+    end
+  end
+
   if not can_place then
-    local blockers = {}
-    local ok_blk, found_blk = pcall(function()
-      return surface.find_entities_filtered{
-        position = req_pos,
-        radius = 2.0
-      }
-    end)
-    if ok_blk and found_blk then
-      for _, be in ipairs(found_blk) do
-        if be.valid and be.type ~= "resource" and #blockers < 4 then
-          local tag = be.name
-          if be.unit_number then
-            tag = tag .. "#" .. tostring(be.unit_number)
-          end
-          blockers[#blockers + 1] = tag
-        end
-      end
-    end
-    local tile_name = nil
-    local ok_t, tile = pcall(function()
-      return surface.get_tile(math.floor(req_pos.x), math.floor(req_pos.y))
-    end)
-    if ok_t and tile and tile.valid then
-      tile_name = tile.name
-    end
+    local blockers, tile_name = collect_place_blockers(surface, req_pos)
     return record_instant_result("place_entity", false, "failed", "cannot_place_entity", {
       entity = entity_name,
       position = {x = obs.round2(req_pos.x), y = obs.round2(req_pos.y)},
@@ -425,70 +669,11 @@ function actions.place_entity(char, params)
     })
   end
 
-  local dist = dist_xy(char.position, final_pos)
-  if dist > char.build_distance then
-    return record_instant_result("place_entity", false, "failed", "out_of_reach", {
-      distance = obs.round2(dist),
-      build_distance = char.build_distance,
-      position = {x = obs.round2(final_pos.x), y = obs.round2(final_pos.y)}
-    })
+  local ok_p, reason_p, details_p = execute_place_now(char, item_name, entity_name, final_pos, dir, nil)
+  if ok_p then
+    return record_instant_result("place_entity", true, "completed", nil, details_p)
   end
-
-  local stack = inv.find_item_stack(item_name)
-  if not stack or not stack.valid_for_read then
-    return record_instant_result("place_entity", false, "failed", "inventory_remove_failed", {item = item_name})
-  end
-
-  -- Leave the original stack intact until the engine has both placed and
-  -- snapped the entity. A rounded position may cross the build-distance edge.
-  local health = stack.health
-  local built, created = pcall(function() return surface.create_entity{
-    name = entity_name,
-    quality = stack.quality.name,
-    position = final_pos,
-    direction = dir,
-    force = char.force,
-    raise_built = true
-  } end)
-  if not built or not created or not created.valid then
-    return record_instant_result("place_entity", false, "failed", "create_entity_failed", {
-      entity = entity_name,
-      position = final_pos
-    })
-  end
-
-  if dist_xy(char.position, created.position) > char.build_distance then
-    created.destroy{raise_destroy = true}
-    return record_instant_result("place_entity", false, "failed", "out_of_reach", {})
-  end
-  stack.count = stack.count - 1
-  if health < 1 and created.health then created.health = created.max_health * health end
-
-  local details = {
-    unit_number = created.unit_number,
-    name = created.name,
-    position = {x = obs.round2(created.position.x), y = obs.round2(created.position.y)},
-    direction = obs.DIR_NAMES[created.direction] or tostring(created.direction)
-  }
-  if created.type == "mining-drill" or created.type == "inserter" then
-    local ok_dp, dp = pcall(function() return created.drop_position end)
-    if ok_dp and dp and dp.x ~= nil and dp.y ~= nil then
-      details.drop_position = {x = obs.round2(dp.x), y = obs.round2(dp.y)}
-    end
-  end
-  if created.type == "inserter" then
-    local ok_pp, pp = pcall(function() return created.pickup_position end)
-    if ok_pp and pp and pp.x ~= nil and pp.y ~= nil then
-      details.pickup_position = {x = obs.round2(pp.x), y = obs.round2(pp.y)}
-    end
-  end
-  if created.type == "mining-drill" then
-    local ok_mt, mt = pcall(function() return created.mining_target end)
-    if ok_mt and mt and mt.valid and mt.name then
-      details.mining_target = mt.name
-    end
-  end
-  return record_instant_result("place_entity", true, "completed", nil, details)
+  return record_instant_result("place_entity", false, "failed", reason_p, details_p)
 end
 
 local INV_CRAFTER_INPUT = defines.inventory.crafter_input
@@ -1180,6 +1365,52 @@ function actions.on_tick()
 
   if not char or not char.valid then
     finish_action(false, "failed", "agent_character_invalid", {})
+    return
+  end
+
+  if act.type == "place_entity" then
+    local surface = char.surface
+    local can_now = surface.can_place_entity{
+      name = act.entity_name,
+      position = act.req_pos,
+      direction = act.dir,
+      force = char.force,
+      build_check_type = defines.build_check_type.manual
+    }
+    if can_now then
+      local ok_p, reason_p, details_p = execute_place_now(
+        char,
+        act.item_name,
+        act.entity_name,
+        act.req_pos,
+        act.dir,
+        {
+          stepped_aside = true,
+          step_aside_from = {x = obs.round2(act.start_pos.x), y = obs.round2(act.start_pos.y)},
+          step_aside_to = {x = obs.round2(char.position.x), y = obs.round2(char.position.y)}
+        }
+      )
+      if ok_p then
+        finish_action(true, "completed", nil, details_p)
+      else
+        finish_action(false, "failed", reason_p, details_p)
+      end
+      return
+    end
+    local dist_step = dist_xy(char.position, act.step_pos)
+    if dist_step <= 0.3 or elapsed >= act.max_ticks or (act.walk_state.stuck_count or 0) >= 6 then
+      local blockers, tile_name = collect_place_blockers(surface, act.req_pos)
+      finish_action(false, "failed", "cannot_place_entity", {
+        entity = act.entity_name,
+        position = {x = obs.round2(act.req_pos.x), y = obs.round2(act.req_pos.y)},
+        direction = obs.DIR_NAMES[act.dir] or tostring(act.dir),
+        blocking_entities = blockers,
+        tile = tile_name,
+        step_aside_attempted = true
+      })
+      return
+    end
+    step_walk_towards(char, act.step_pos, act.walk_state)
     return
   end
 
