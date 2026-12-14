@@ -1,0 +1,9 @@
+{
+  "name": "clef2_agent",
+  "version": "0.1.0",
+  "title": "Clef-2 Agent Interface",
+  "author": "kusuriya-labs",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1"],
+  "description": "Structured RCON observation and non-cheating on_tick action primitives for Clef-2 Factorio agent evaluation."
+}

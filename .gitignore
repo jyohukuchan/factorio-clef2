@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Factorio binaries, assets, saves, and runtime directories (never commit)
+factorio/
+headless/
+*.zip
+saves/
+write-data/
+logs/
+runs/
+trajectories/
+
+# Large media & temporary outputs
+*.mp4
+*.mkv
+*.webm
+*.avi
+*.mov
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*~

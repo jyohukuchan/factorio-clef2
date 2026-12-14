@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Tier 1: freeplay_smelt (seed=99999) — Hybrid v3 (Clef-2 S1 + Qwen4 S2)</title>
+<style>
+  :root {
+    --bg: #0f131a;
+    --panel: #161c26;
+    --panel2: #1d2533;
+    --border: #2a3447;
+    --text: #e4ebf7;
+    --muted: #8b9bb4;
+    --accent: #4fb3ff;
+    --ok: #46d185;
+    --warn: #f0ad4e;
+    --err: #ef6262;
+    --purple: #b084f7;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    gap: 12px; flex-shrink: 0;
+  }
+  header .title { font-weight: 700; font-size: 14px; letter-spacing: 0.2px; }
+  header .meta { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  main {
+    flex: 1; display: grid; grid-template-columns: minmax(420px, 1.35fr) minmax(360px, 1fr);
+    min-height: 0;
+  }
+  .left-pane {
+    display: flex; flex-direction: column; border-right: 1px solid var(--border); min-height: 0;
+  }
+  .canvas-wrap {
+    flex: 1; position: relative; background: #0c1016; overflow: hidden; min-height: 0;
+  }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .legend {
+    position: absolute; top: 10px; left: 10px;
+    background: rgba(15, 19, 26, 0.85); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 8px; font-size: 11px; color: var(--muted);
+    display: flex; flex-wrap: wrap; gap: 8px; pointer-events: none; max-width: 92%;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 4px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .controls {
+    background: var(--panel); border-top: 1px solid var(--border);
+    padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
+  }
+  .ctrl-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button, select {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+  }
+  button:hover, select:hover { border-color: var(--accent); }
+  button.active { background: #1e3b5c; border-color: var(--accent); color: #fff; }
+  input[type="range"] { flex: 1; min-width: 140px; accent-color: var(--accent); }
+  .step-counter { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--text); min-width: 155px; text-align: right; }
+  .right-pane {
+    overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px;
+    background: var(--bg);
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 7px; padding: 9px 11px;
+  }
+  .card h3 {
+    margin: 0 0 6px 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px;
+    color: var(--muted); display: flex; align-items: center; justify-content: space-between;
+  }
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  }
+  .badge.s1 { background: rgba(70, 209, 133, 0.16); color: var(--ok); border: 1px solid rgba(70, 209, 133, 0.4); }
+  .badge.s2 { background: rgba(240, 173, 78, 0.16); color: var(--warn); border: 1px solid rgba(240, 173, 78, 0.4); }
+  .badge.chat { background: rgba(79, 179, 255, 0.16); color: var(--accent); border: 1px solid rgba(79, 179, 255, 0.4); }
+  .badge.ok { background: rgba(70, 209, 133, 0.16); color: var(--ok); }
+  .badge.fail { background: rgba(239, 98, 98, 0.18); color: var(--err); }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+  }
+  .code-box {
+    background: #0c1016; border: 1px solid var(--border); border-radius: 5px;
+    padding: 6px 8px; max-height: 170px; overflow: auto;
+  }
+  .pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .pill {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 4px;
+    padding: 2px 6px; font-size: 11.5px; font-family: ui-monospace, monospace;
+  }
+  .bar-row { display: flex; align-items: center; gap: 8px; margin: 4px 0; font-size: 11.5px; }
+  .bar-label { width: 110px; color: var(--muted); }
+  .bar-track { flex: 1; height: 8px; background: #0c1016; border-radius: 4px; overflow: hidden; border: 1px solid var(--border); }
+  .bar-fill { height: 100%; background: var(--accent); transition: width 0.12s; }
+  .bar-fill.warn { background: var(--warn); }
+  .bar-fill.err { background: var(--err); }
+  .bar-fill.ok { background: var(--ok); }
+  .muted { color: var(--muted); font-size: 11.5px; }
+  .kv-grid { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 12px; }
+  .kv-k { color: var(--muted); }
+  details summary { cursor: pointer; color: var(--accent); font-size: 11.5px; margin-top: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <div class="title" id="hdr-title">Factorio 2D Headless Replay</div>
+    <div class="meta" id="hdr-goal"></div>
+  </div>
+  <div class="meta" id="hdr-stats"></div>
+</header>
+<main>
+  <section class="left-pane">
+    <div class="canvas-wrap">
+      <canvas id="mapCanvas"></canvas>
+      <div class="legend">
+        <span class="legend-item"><span class="dot" style="background:#ffd84d"></span>Agent</span>
+        <span class="legend-item"><span class="dot" style="background:#6aa3d8"></span>Iron</span>
+        <span class="legend-item"><span class="dot" style="background:#e08244"></span>Copper</span>
+        <span class="legend-item"><span class="dot" style="background:#545b69"></span>Coal</span>
+        <span class="legend-item"><span class="dot" style="background:#c9ba8e"></span>Stone</span>
+        <span class="legend-item"><span class="dot" style="background:#f08c3a"></span>Furnace</span>
+        <span class="legend-item"><span class="dot" style="background:#56c2d6"></span>Drill</span>
+        <span class="legend-item"><span class="dot" style="background:#d9534f"></span>Chest</span>
+        <span class="legend-item"><span class="dot" style="background:#38f2ff"></span>AI Coord</span>
+      </div>
+    </div>
+    <div class="controls">
+      <div class="ctrl-row">
+        <button id="btnFirst" title="First (Home)">|&lt;</button>
+        <button id="btnPrev" title="Prev (Left)">&lt;</button>
+        <button id="btnPlay" title="Play/Pause (Space)">Play</button>
+        <button id="btnNext" title="Next (Right)">&gt;</button>
+        <button id="btnLast" title="Last (End)">&gt;|</button>
+        <input type="range" id="scrubber" min="0" max="0" value="0" />
+        <span class="step-counter" id="stepCounter">Step 0 / 0</span>
+      </div>
+      <div class="ctrl-row">
+        <span class="muted">Speed:</span>
+        <select id="speedSel">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="2">2x</option>
+          <option value="4">4x</option>
+        </select>
+        <button id="btnCamFollow" class="active">Cam: Auto-Follow</button>
+        <button id="btnCamFit">Cam: Fit All</button>
+        <button id="btnZoomIn">+</button>
+        <button id="btnZoomOut">-</button>
+        <span class="muted" style="margin-left:auto">Keys: Space / &larr; &rarr; / Drag / Wheel</span>
+      </div>
+    </div>
+  </section>
+  <aside class="right-pane">
+    <div class="card" id="cardAction">
+      <h3><span>Step &amp; Action</span><span id="sourceBadge"></span></h3>
+      <div id="actionSummary" class="mono"></div>
+      <div id="actionResult" class="muted" style="margin-top:4px;"></div>
+    </div>
+    <div class="card" id="cardS1">
+      <h3><span>Clef-2 System 1 &amp; Escalation</span><span id="phaseBadge" class="muted"></span></h3>
+      <div id="s1Body"></div>
+    </div>
+    <div class="card" id="cardInv">
+      <h3><span>Inventory &amp; Production</span><span id="tickInfo" class="muted"></span></h3>
+      <div class="muted" style="margin-bottom:4px">Inventory</div>
+      <div id="invPills" class="pills"></div>
+      <div class="muted" style="margin:6px 0 4px">Produced</div>
+      <div id="prodPills" class="pills"></div>
+      <div class="muted" style="margin:6px 0 4px">Milestones</div>
+      <div id="milestoneList" class="mono muted"></div>
+    </div>
+    <div class="card" id="cardNotes">
+      <h3><span>AI Workspace: Notes &amp; Coords</span><span class="muted" id="coordCount"></span></h3>
+      <div id="notesBody" class="code-box mono"></div>
+      <div id="coordsBody" class="code-box mono" style="margin-top:6px;"></div>
+    </div>
+    <div class="card" id="cardPython">
+      <h3><span>Python Simulator (run_python)</span><span class="muted" id="pyCount"></span></h3>
+      <div id="pyBody" class="mono muted">No Python runs in this step.</div>
+    </div>
+    <div class="card" id="cardReasoning">
+      <h3><span>Qwen4 System 2 Thinking</span><span class="muted" id="thinkInfo"></span></h3>
+      <div id="reasoningBody" class="code-box mono muted">No reasoning content for this step.</div>
+    </div>
+  </aside>
+</main>
+<script>
+const REPLAY_DATA = {"schema_version":"factorio_replay_v1","meta":{"goal":"Bootstrap smelting and produce iron-plate, then prepare for automation.","policy":"clef2_systemone:hybrid:Cloudflare/clef-2","formatter":"compact_json","memory":"ai_workspace_4","environment":{"mode":"freeplay","scenario":"base/freeplay","seed":99999,"starting_items":"none","pause_when_idle":true,"game_speed":4.0,"enable_space_age":false,"enable_recycler":false,"map_gen_overrides":{}},"termination_reason":"stop_condition_met","steps_executed":11,"metrics":{"steps_executed":11,"actions_succeeded":11,"action_success_rate":1.0,"episode_seconds":20.0906,"mean_decision_ms":258.288,"chat_calls":0,"systemone_calls":11,"system1_accepts":11,"system2_fallbacks":0,"total_input_tokens":19250,"total_output_tokens":0,"elapsed_game_ticks":4086}},"bounds":{"min_x":-49.15,"max_x":54.2,"min_y":-62.54,"max_y":113.52},"frames":[{"frame_index":0,"step":-1,"label":"Initial State","tick":4,"tick_delta":0,"agent_position":{"x":0.0,"y":0.0},"trail":[{"x":0.0,"y":0.0}],"inventory":{},"produced":{},"entities":[],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":30.5,"y":-25.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":39.76},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":30.17},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.05,"y":88.2},"total_amount":48244,"distance":88.26}],"action":null,"action_ok":true,"action_reason":null,"action_result":null,"decision_meta":null,"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":1,"step":0,"label":"Step 0","tick":818,"tick_delta":814,"agent_position":{"x":0.0,"y":-30.87},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87}],"inventory":{"stone":5},"produced":{"stone":5},"entities":[],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":24.42},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.05,"y":88.2},"total_amount":48244,"distance":88.26}],"action":{"cmd":"mine_nearest","resource_name":"stone","count":5,"max_ticks":1800},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"action_type":"mine_nearest","action_id":1,"status":"completed","started_tick":4,"finished_tick":818,"elapsed_ticks":814,"details":{"item":"stone","gained":5,"requested":5}},"decision_meta":{"decision_source":"system1","selected_key":"act_00","confidence":0.9016,"top1_top2_margin":0.8211,"phase":"gather_raw","stuck_or_looping":false,"stuck_prob":0.035,"plan_progress":0.039,"candidate_count":5,"s1_latency_ms":235.993,"s1_input_tokens":1492,"s1_output_tokens":0,"escalation_gate":{"confidence":0.9016,"confidence_threshold":0.55,"top1_top2_margin":0.8211,"confidence_margin_threshold":0.15,"stuck_prob":0.035,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":2,"step":1,"label":"Step 1","tick":850,"tick_delta":32,"agent_position":{"x":0.0,"y":-30.87},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87}],"inventory":{"stone-furnace":1},"produced":{"stone":5},"entities":[],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":24.42},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.05,"y":88.2},"total_amount":48244,"distance":88.26}],"action":{"cmd":"craft","recipe":"stone-furnace","count":1,"max_ticks":1800},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"action_type":"craft","action_id":2,"status":"completed","started_tick":818,"finished_tick":850,"elapsed_ticks":32,"details":{"recipe":"stone-furnace","crafted":1}},"decision_meta":{"decision_source":"system1","selected_key":"act_01","confidence":0.9681,"top1_top2_margin":0.9519,"phase":"gather_raw","stuck_or_looping":false,"stuck_prob":0.016,"plan_progress":1.0042,"candidate_count":6,"s1_latency_ms":245.033,"s1_input_tokens":1611,"s1_output_tokens":0,"escalation_gate":{"confidence":0.9681,"confidence_threshold":0.55,"top1_top2_margin":0.9519,"confidence_margin_threshold":0.15,"stuck_prob":0.016,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":3,"step":2,"label":"Step 2","tick":850,"tick_delta":0,"agent_position":{"x":0.0,"y":-30.87},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87}],"inventory":{},"produced":{"stone":5},"entities":[{"name":"stone-furnace","type":"furnace","kind":"furnace","position":{"x":2.0,"y":-31.0},"unit_number":26,"direction":"north","status":"no_fuel"}],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":24.42},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.05,"y":88.2},"total_amount":48244,"distance":88.26}],"action":{"cmd":"place_entity","item":"stone-furnace","x":2.0,"y":-30.87,"direction":"north","find_non_colliding":true,"search_radius":6},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"accepted":true,"started_tick":850,"finished_tick":850,"elapsed_ticks":0,"busy":false,"tick":850,"action_type":"place_entity","status":"completed","details":{"unit_number":26,"name":"stone-furnace","position":{"x":2,"y":-31},"direction":"north"}},"decision_meta":{"decision_source":"system1","selected_key":"act_00","confidence":0.8681,"top1_top2_margin":0.7902,"phase":"bootstrap_smelt","stuck_or_looping":false,"stuck_prob":0.0052,"plan_progress":1.0712,"candidate_count":6,"s1_latency_ms":249.159,"s1_input_tokens":1676,"s1_output_tokens":0,"escalation_gate":{"confidence":0.8681,"confidence_threshold":0.55,"top1_top2_margin":0.7902,"confidence_margin_threshold":0.15,"stuck_prob":0.0052,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":4,"step":3,"label":"Step 3","tick":2284,"tick_delta":1434,"agent_position":{"x":24.5,"y":81.96},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87},{"x":24.5,"y":81.96}],"inventory":{"coal":5},"produced":{"coal":5,"stone":5},"entities":[{"name":"stone-furnace","type":"furnace","kind":"furnace","position":{"x":2.0,"y":-31.0},"unit_number":26,"direction":"north","status":"no_fuel"}],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":24.42},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.33,"y":96.48},"total_amount":359296,"distance":2.73}],"action":{"cmd":"mine_nearest","resource_name":"coal","count":5,"max_ticks":1800},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"action_type":"mine_nearest","action_id":3,"status":"completed","started_tick":850,"finished_tick":2284,"elapsed_ticks":1434,"details":{"item":"coal","gained":5,"requested":5}},"decision_meta":{"decision_source":"system1","selected_key":"act_03","confidence":0.6144,"top1_top2_margin":0.2983,"phase":"bootstrap_smelt","stuck_or_looping":false,"stuck_prob":0.0228,"plan_progress":1.1262,"candidate_count":5,"s1_latency_ms":252.798,"s1_input_tokens":1712,"s1_output_tokens":0,"escalation_gate":{"confidence":0.6144,"confidence_threshold":0.55,"top1_top2_margin":0.2983,"confidence_margin_threshold":0.15,"stuck_prob":0.0228,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":5,"step":4,"label":"Step 4","tick":3610,"tick_delta":1326,"agent_position":{"x":29.46,"y":-22.9},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87},{"x":24.5,"y":81.96},{"x":29.46,"y":-22.9}],"inventory":{"coal":5,"iron-ore":5},"produced":{"coal":5,"stone":5,"iron-ore":5},"entities":[{"name":"stone-furnace","type":"furnace","kind":"furnace","position":{"x":2.0,"y":-31.0},"unit_number":26,"direction":"north","status":"no_fuel"}],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":54.94},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.33,"y":96.48},"total_amount":359296,"distance":2.73}],"action":{"cmd":"mine_nearest","resource_name":"iron-ore","count":5,"max_ticks":1800},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"action_type":"mine_nearest","action_id":4,"status":"completed","started_tick":2284,"finished_tick":3610,"elapsed_ticks":1326,"details":{"item":"iron-ore","gained":5,"requested":5}},"decision_meta":{"decision_source":"system1","selected_key":"act_01","confidence":0.9348,"top1_top2_margin":0.9056,"phase":"bootstrap_smelt","stuck_or_looping":false,"stuck_prob":0.0673,"plan_progress":1.1357,"candidate_count":5,"s1_latency_ms":243.871,"s1_input_tokens":1586,"s1_output_tokens":0,"escalation_gate":{"confidence":0.9348,"confidence_threshold":0.55,"top1_top2_margin":0.9056,"confidence_margin_threshold":0.15,"stuck_prob":0.0673,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":6,"step":5,"label":"Step 5","tick":3790,"tick_delta":180,"agent_position":{"x":5.6,"y":-29.54},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87},{"x":24.5,"y":81.96},{"x":29.46,"y":-22.9},{"x":5.6,"y":-29.54}],"inventory":{"coal":5,"iron-ore":5},"produced":{"coal":5,"stone":5,"iron-ore":5},"entities":[{"name":"stone-furnace","type":"furnace","kind":"furnace","position":{"x":2.0,"y":-31.0},"unit_number":26,"direction":"north","status":"no_fuel"}],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":30.17},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.33,"y":96.48},"total_amount":359296,"distance":2.73}],"action":{"cmd":"walk_to","x":2.0,"y":-31.0,"radius":4.0,"max_ticks":1800},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"action_type":"walk_to","action_id":5,"status":"completed","started_tick":3610,"finished_tick":3790,"elapsed_ticks":180,"details":{"position":{"x":5.6,"y":-29.54},"distance":3.88}},"decision_meta":{"decision_source":"system1","selected_key":"act_01","confidence":0.9729,"top1_top2_margin":0.9646,"phase":"bootstrap_smelt","stuck_or_looping":false,"stuck_prob":0.0302,"plan_progress":1.1042,"candidate_count":6,"s1_latency_ms":273.712,"s1_input_tokens":1911,"s1_output_tokens":0,"escalation_gate":{"confidence":0.9729,"confidence_threshold":0.55,"top1_top2_margin":0.9646,"confidence_margin_threshold":0.15,"stuck_prob":0.0302,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":7,"step":6,"label":"Step 6","tick":3790,"tick_delta":0,"agent_position":{"x":5.6,"y":-29.54},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87},{"x":24.5,"y":81.96},{"x":29.46,"y":-22.9},{"x":5.6,"y":-29.54}],"inventory":{"iron-ore":5},"produced":{"coal":5,"stone":5,"iron-ore":5},"entities":[{"name":"stone-furnace","type":"furnace","kind":"furnace","position":{"x":2.0,"y":-31.0},"unit_number":26,"direction":"north","status":"no_ingredients","inventories":{"fuel":{"coal":5}}}],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":30.17},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.33,"y":96.48},"total_amount":359296,"distance":2.73}],"action":{"cmd":"insert_item","unit_number":26,"item":"coal","count":5,"inventory_type":"fuel"},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"accepted":true,"started_tick":3790,"finished_tick":3790,"elapsed_ticks":0,"busy":false,"tick":3790,"action_type":"insert_item","status":"completed","details":{"unit_number":26,"item":"coal","inserted":5,"requested":5,"inventory_used":"fuel"}},"decision_meta":{"decision_source":"system1","selected_key":"act_00","confidence":0.9791,"top1_top2_margin":0.9647,"phase":"bootstrap_smelt","stuck_or_looping":false,"stuck_prob":0.0062,"plan_progress":1.3641,"candidate_count":7,"s1_latency_ms":279.925,"s1_input_tokens":1968,"s1_output_tokens":0,"escalation_gate":{"confidence":0.9791,"confidence_threshold":0.55,"top1_top2_margin":0.9647,"confidence_margin_threshold":0.15,"stuck_prob":0.0062,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":8,"step":7,"label":"Step 7","tick":3790,"tick_delta":0,"agent_position":{"x":5.6,"y":-29.54},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87},{"x":24.5,"y":81.96},{"x":29.46,"y":-22.9},{"x":5.6,"y":-29.54}],"inventory":{},"produced":{"coal":5,"stone":5,"iron-ore":5},"entities":[{"name":"stone-furnace","type":"furnace","kind":"furnace","position":{"x":2.0,"y":-31.0},"unit_number":26,"direction":"north","status":"no_ingredients","inventories":{"fuel":{"coal":5},"input":{"iron-ore":5}}}],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":30.17},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.33,"y":96.48},"total_amount":359296,"distance":2.73}],"action":{"cmd":"insert_item","unit_number":26,"item":"iron-ore","count":5,"inventory_type":"input"},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"accepted":true,"started_tick":3790,"finished_tick":3790,"elapsed_ticks":0,"busy":false,"tick":3790,"action_type":"insert_item","status":"completed","details":{"unit_number":26,"item":"iron-ore","inserted":5,"requested":5,"inventory_used":"crafter_input"}},"decision_meta":{"decision_source":"system1","selected_key":"act_00","confidence":0.9732,"top1_top2_margin":0.9548,"phase":"bootstrap_smelt","stuck_or_looping":false,"stuck_prob":0.0035,"plan_progress":1.5483,"candidate_count":6,"s1_latency_ms":265.68,"s1_input_tokens":1865,"s1_output_tokens":0,"escalation_gate":{"confidence":0.9732,"confidence_threshold":0.55,"top1_top2_margin":0.9548,"confidence_margin_threshold":0.15,"stuck_prob":0.0035,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":9,"step":8,"label":"Step 8","tick":3850,"tick_delta":60,"agent_position":{"x":5.6,"y":-29.54},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87},{"x":24.5,"y":81.96},{"x":29.46,"y":-22.9},{"x":5.6,"y":-29.54}],"inventory":{},"produced":{"coal":5,"stone":5,"iron-ore":5},"entities":[{"name":"stone-furnace","type":"furnace","kind":"furnace","position":{"x":2.0,"y":-31.0},"unit_number":26,"direction":"north","status":"working","recipe":"iron-plate","inventories":{"fuel":{"coal":4},"input":{"iron-ore":4}}}],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":30.17},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.33,"y":96.48},"total_amount":359296,"distance":2.73}],"action":{"cmd":"wait_ticks","ticks":60},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"action_type":"wait_ticks","action_id":6,"status":"completed","started_tick":3790,"finished_tick":3850,"elapsed_ticks":60,"details":{"waited":60}},"decision_meta":{"decision_source":"system1","selected_key":"act_04","confidence":0.941,"top1_top2_margin":0.9162,"phase":"bootstrap_smelt","stuck_or_looping":false,"stuck_prob":0.0409,"plan_progress":1.7834,"candidate_count":5,"s1_latency_ms":261.609,"s1_input_tokens":1788,"s1_output_tokens":0,"escalation_gate":{"confidence":0.941,"confidence_threshold":0.55,"top1_top2_margin":0.9162,"confidence_margin_threshold":0.15,"stuck_prob":0.0409,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":10,"step":9,"label":"Step 9","tick":4090,"tick_delta":240,"agent_position":{"x":5.6,"y":-29.54},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87},{"x":24.5,"y":81.96},{"x":29.46,"y":-22.9},{"x":5.6,"y":-29.54}],"inventory":{},"produced":{"coal":5,"stone":5,"iron-ore":5,"iron-plate":1},"entities":[{"name":"stone-furnace","type":"furnace","kind":"furnace","position":{"x":2.0,"y":-31.0},"unit_number":26,"direction":"north","status":"working","recipe":"iron-plate","inventories":{"fuel":{"coal":4},"input":{"iron-ore":3},"output":{"iron-plate":1}}}],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":30.17},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.33,"y":96.48},"total_amount":359296,"distance":2.73}],"action":{"cmd":"wait_ticks","ticks":240},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"action_type":"wait_ticks","action_id":7,"status":"completed","started_tick":3850,"finished_tick":4090,"elapsed_ticks":240,"details":{"waited":240}},"decision_meta":{"decision_source":"system1","selected_key":"act_04","confidence":0.9113,"top1_top2_margin":0.8695,"phase":"bootstrap_smelt","stuck_or_looping":false,"stuck_prob":0.0646,"plan_progress":1.9161,"candidate_count":5,"s1_latency_ms":261.213,"s1_input_tokens":1781,"s1_output_tokens":0,"escalation_gate":{"confidence":0.9113,"confidence_threshold":0.55,"top1_top2_margin":0.8695,"confidence_margin_threshold":0.15,"stuck_prob":0.0646,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""},{"frame_index":11,"step":10,"label":"Step 10","tick":4090,"tick_delta":0,"agent_position":{"x":5.6,"y":-29.54},"trail":[{"x":0.0,"y":0.0},{"x":0.0,"y":-30.87},{"x":24.5,"y":81.96},{"x":29.46,"y":-22.9},{"x":5.6,"y":-29.54}],"inventory":{"iron-plate":1},"produced":{"coal":5,"stone":5,"iron-ore":5,"iron-plate":1},"entities":[{"name":"stone-furnace","type":"furnace","kind":"furnace","position":{"x":2.0,"y":-31.0},"unit_number":26,"direction":"north","status":"working","recipe":"iron-plate","inventories":{"fuel":{"coal":4},"input":{"iron-ore":3}}}],"resources":[{"name":"stone","nearest":{"x":-0.5,"y":-33.5},"center":{"x":0.09,"y":-42.57},"total_amount":205439,"distance":33.5},{"name":"iron-ore","nearest":{"x":20.5,"y":-45.5},"center":{"x":37.16,"y":-44.01},"total_amount":476646,"distance":25.18},{"name":"copper-ore","nearest":{"x":-23.5,"y":-37.5},"center":{"x":-32.11,"y":-44.13},"total_amount":235670,"distance":30.17},{"name":"coal","nearest":{"x":25.5,"y":84.5},"center":{"x":29.33,"y":96.48},"total_amount":359296,"distance":2.73}],"action":{"cmd":"take_item","unit_number":26,"item":"iron-plate","count":1,"inventory_type":"output"},"action_ok":true,"action_reason":null,"action_result":{"ok":true,"accepted":true,"started_tick":4090,"finished_tick":4090,"elapsed_ticks":0,"busy":false,"tick":4090,"action_type":"take_item","status":"completed","details":{"unit_number":26,"item":"iron-plate","taken":1,"requested":1,"inventory_used":"crafter_output"}},"decision_meta":{"decision_source":"system1","selected_key":"act_00","confidence":0.8812,"top1_top2_margin":0.7988,"phase":"bootstrap_smelt","stuck_or_looping":false,"stuck_prob":0.0767,"plan_progress":1.9577,"candidate_count":6,"s1_latency_ms":265.839,"s1_input_tokens":1860,"s1_output_tokens":0,"escalation_gate":{"confidence":0.8812,"confidence_threshold":0.55,"top1_top2_margin":0.7988,"confidence_margin_threshold":0.15,"stuck_prob":0.0767,"stuck_threshold":0.7,"is_stuck":false,"escalated":false,"reason":null}},"milestones":[],"ai_notes":"","ai_coords":{},"plan_notes":[],"python_runs":[],"workspace_tool_trace":[],"reasoning_content":""}]};
+
+const RES_COLORS = {
+  "iron-ore": "#6aa3d8",
+  "copper-ore": "#e08244",
+  "coal": "#545b69",
+  "stone": "#c9ba8e",
+  "uranium-ore": "#70e05a",
+  "crude-oil": "#a45de0",
+  "wood": "#5d9e58"
+};
+const ENT_COLORS = {
+  "furnace": "#f08c3a",
+  "drill": "#56c2d6",
+  "chest": "#d9534f",
+  "belt": "#d6b849",
+  "inserter": "#e6ca52",
+  "assembler": "#6699e6",
+  "lab": "#9b78f0",
+  "power": "#4cc48a",
+  "other": "#98a3b8"
+};
+
+const frames = REPLAY_DATA.frames || [];
+const bounds = REPLAY_DATA.bounds || {min_x:-30, max_x:30, min_y:-30, max_y:30};
+const meta = REPLAY_DATA.meta || {};
+
+let currentIdx = 0;
+let playing = false;
+let speed = 1.0;
+let camMode = "follow"; // "follow" | "fit" | "manual"
+let camX = 0, camY = 0, zoom = 10.0; // pixels per Factorio tile
+let lastTickMs = 0;
+let dragging = false, dragStartX = 0, dragStartY = 0, dragCamX = 0, dragCamY = 0;
+
+const canvas = document.getElementById("mapCanvas");
+const ctx = canvas.getContext("2d");
+const scrubber = document.getElementById("scrubber");
+scrubber.max = Math.max(0, frames.length - 1);
+
+document.getElementById("hdr-title").textContent =
+  `Factorio Replay — ${meta.policy || "policy"} (${meta.memory || "memory"})`;
+document.getElementById("hdr-goal").textContent = `Goal: ${meta.goal || "(none)"}`;
+document.getElementById("hdr-stats").textContent =
+  `End: ${meta.termination_reason || "-"} | Steps: ${meta.steps_executed || 0} | Ticks: ${(meta.metrics && meta.metrics.elapsed_game_ticks) || 0}`;
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function fitCameraToBounds() {
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(100, rect.width);
+  const h = Math.max(100, rect.height);
+  const bw = Math.max(10, bounds.max_x - bounds.min_x);
+  const bh = Math.max(10, bounds.max_y - bounds.min_y);
+  camX = (bounds.min_x + bounds.max_x) / 2;
+  camY = (bounds.min_y + bounds.max_y) / 2;
+  zoom = Math.max(2.0, Math.min(28.0, Math.min((w * 0.88) / bw, (h * 0.88) / bh)));
+}
+
+function updateCameraForFrame(fr) {
+  if (camMode === "fit") {
+    fitCameraToBounds();
+  } else if (camMode === "follow" && fr && fr.agent_position) {
+    camX = fr.agent_position.x;
+    camY = fr.agent_position.y;
+    if (zoom < 3) zoom = 8.0;
+  }
+}
+
+function worldToScreen(wx, wy, w, h) {
+  return [(wx - camX) * zoom + w / 2, (wy - camY) * zoom + h / 2];
+}
+
+function dirAngle(dir) {
+  const d = String(dir || "north").toLowerCase();
+  if (d === "east" || d === "2" || d === "4") return 0;
+  if (d === "south" || d === "4" || d === "8") return Math.PI / 2;
+  if (d === "west" || d === "6" || d === "12") return Math.PI;
+  return -Math.PI / 2; // north
+}
+
+function drawMap(fr) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(1, Math.floor(rect.width));
+  const h = Math.max(1, Math.floor(rect.height));
+  if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#10151d";
+  ctx.fillRect(0, 0, w, h);
+
+  // Tile grid
+  const stepTiles = zoom >= 12 ? 4 : (zoom >= 5 ? 8 : 16);
+  const wx0 = camX - w / (2 * zoom);
+  const wx1 = camX + w / (2 * zoom);
+  const wy0 = camY - h / (2 * zoom);
+  const wy1 = camY + h / (2 * zoom);
+  ctx.strokeStyle = "rgba(75, 95, 125, 0.18)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let gx = Math.floor(wx0 / stepTiles) * stepTiles; gx <= wx1; gx += stepTiles) {
+    const [sx] = worldToScreen(gx, 0, w, h);
+    ctx.moveTo(sx, 0); ctx.lineTo(sx, h);
+  }
+  for (let gy = Math.floor(wy0 / stepTiles) * stepTiles; gy <= wy1; gy += stepTiles) {
+    const [, sy] = worldToScreen(0, gy, w, h);
+    ctx.moveTo(0, sy); ctx.lineTo(w, sy);
+  }
+  ctx.stroke();
+
+  // Origin crosshair
+  const [ox, oy] = worldToScreen(0, 0, w, h);
+  ctx.strokeStyle = "rgba(130, 160, 200, 0.35)";
+  ctx.beginPath();
+  ctx.moveTo(ox - 8, oy); ctx.lineTo(ox + 8, oy);
+  ctx.moveTo(ox, oy - 8); ctx.lineTo(ox, oy + 8);
+  ctx.stroke();
+
+  if (!fr) return;
+
+  // Resources
+  for (const r of (fr.resources || [])) {
+    const c = r.center || r.nearest;
+    if (!c) continue;
+    const [sx, sy] = worldToScreen(c.x, c.y, w, h);
+    const col = RES_COLORS[r.name] || "#8aa0b8";
+    const rad = Math.max(8, Math.min(26, (r.total_amount ? Math.log10(r.total_amount + 10) * 3.8 : 10) * (zoom / 8)));
+    ctx.fillStyle = col + "33";
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(sx, sy, rad, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    if (r.nearest && (r.nearest.x !== c.x || r.nearest.y !== c.y)) {
+      const [nx, ny] = worldToScreen(r.nearest.x, r.nearest.y, w, h);
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(nx, ny, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = "#dce6f5";
+    ctx.font = "11px ui-monospace, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(r.name.replace("-ore", ""), sx, sy - rad - 3);
+  }
+
+  // Entities
+  for (const e of (fr.entities || [])) {
+    const p = e.position;
+    if (!p) continue;
+    const [sx, sy] = worldToScreen(p.x, p.y, w, h);
+    const col = ENT_COLORS[e.kind] || "#98a3b8";
+    const sz = Math.max(10, Math.min(24, zoom * 1.8));
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.fillStyle = col + "cc";
+    ctx.strokeStyle = (e.status === "working") ? "#ffe169" : "#0b0e14";
+    ctx.lineWidth = (e.status === "working") ? 2.2 : 1.4;
+
+    if (e.kind === "furnace") {
+      ctx.fillRect(-sz/2, -sz/2, sz, sz);
+      ctx.strokeRect(-sz/2, -sz/2, sz, sz);
+      if (e.status === "working") {
+        ctx.fillStyle = "#ffdf6b";
+        ctx.beginPath(); ctx.arc(0, 0, sz * 0.22, 0, Math.PI * 2); ctx.fill();
+      }
+    } else if (e.kind === "drill" || e.kind === "belt" || e.kind === "inserter") {
+      ctx.fillRect(-sz/2, -sz/2, sz, sz);
+      ctx.strokeRect(-sz/2, -sz/2, sz, sz);
+      // Direction arrow
+      ctx.rotate(dirAngle(e.direction));
+      ctx.strokeStyle = "#0b0e14";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-sz*0.25, 0); ctx.lineTo(sz*0.32, 0);
+      ctx.lineTo(sz*0.12, -sz*0.2); ctx.moveTo(sz*0.32, 0); ctx.lineTo(sz*0.12, sz*0.2);
+      ctx.stroke();
+    } else {
+      ctx.fillRect(-sz*0.45, -sz*0.45, sz*0.9, sz*0.9);
+      ctx.strokeRect(-sz*0.45, -sz*0.45, sz*0.9, sz*0.9);
+    }
+    ctx.restore();
+
+    ctx.fillStyle = "#e4ebf7";
+    ctx.font = "10.5px ui-monospace, monospace";
+    ctx.textAlign = "center";
+    const tag = e.name.replace("burner-mining-drill", "drill").replace("stone-furnace", "furnace")
+      + (e.unit_number != null ? ` #${e.unit_number}` : "");
+    ctx.fillText(tag, sx, sy + sz/2 + 11);
+  }
+
+  // AI-recorded coords (coords.json)
+  const aiCoords = fr.ai_coords || {};
+  for (const [label, c] of Object.entries(aiCoords)) {
+    if (!c || c.x == null || c.y == null) continue;
+    const [sx, sy] = worldToScreen(c.x, c.y, w, h);
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.strokeStyle = "#38f2ff";
+    ctx.fillStyle = "rgba(56, 242, 255, 0.22)";
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(0, -8); ctx.lineTo(8, 0); ctx.lineTo(0, 8); ctx.lineTo(-8, 0); ctx.closePath();
+    ctx.fill(); ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = "#38f2ff";
+    ctx.font = "10.5px ui-monospace, monospace";
+    ctx.textAlign = "left";
+    ctx.fillText(`[AI] ${label}`, sx + 10, sy + 3);
+  }
+
+  // Movement trail
+  const trail = fr.trail || [];
+  if (trail.length >= 2) {
+    ctx.strokeStyle = "rgba(255, 216, 77, 0.72)";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    trail.forEach((pt, i) => {
+      const [sx, sy] = worldToScreen(pt.x, pt.y, w, h);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    });
+    ctx.stroke();
+  }
+
+  // Agent marker + reach radius
+  if (fr.agent_position) {
+    const [ax, ay] = worldToScreen(fr.agent_position.x, fr.agent_position.y, w, h);
+    ctx.strokeStyle = "rgba(255, 216, 77, 0.22)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.arc(ax, ay, 10 * zoom, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = "#ffd84d";
+    ctx.strokeStyle = "#10151d";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(ax, ay, 6.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#ffd84d";
+    ctx.font = "bold 11px ui-monospace, monospace";
+    ctx.textAlign = "left";
+    ctx.fillText(`@(${fr.agent_position.x.toFixed(1)}, ${fr.agent_position.y.toFixed(1)})`, ax + 9, ay - 6);
+  }
+
+  // HUD footer overlay on canvas
+  ctx.fillStyle = "rgba(15, 19, 26, 0.78)";
+  ctx.fillRect(8, h - 26, 260, 20);
+  ctx.fillStyle = "#9bb0cc";
+  ctx.font = "11px ui-monospace, monospace";
+  ctx.textAlign = "left";
+  ctx.fillText(`Cam (${camX.toFixed(1)}, ${camY.toFixed(1)}) | Zoom ${zoom.toFixed(1)}px/tile`, 14, h - 12);
+}
+
+function renderRightPane(fr) {
+  if (!fr) return;
+  scrubber.value = currentIdx;
+  document.getElementById("stepCounter").textContent =
+    `${fr.label} (${currentIdx}/${Math.max(0, frames.length - 1)}) | T=${fr.tick}`;
+
+  const dm = fr.decision_meta || {};
+  const src = dm.decision_source || (fr.step < 0 ? "init" : "policy");
+  const srcBadge = document.getElementById("sourceBadge");
+  if (src === "system1") {
+    srcBadge.innerHTML = `<span class="badge s1">Clef-2 System 1 (0 tok)</span>`;
+  } else if (src === "system2_fallback") {
+    srcBadge.innerHTML = `<span class="badge s2">Qwen4 S2 Fallback (${esc(dm.fallback_reason || "escalated")})</span>`;
+  } else if (src.startsWith("chat")) {
+    srcBadge.innerHTML = `<span class="badge chat">Qwen4 Chat (${esc(src)})</span>`;
+  } else {
+    srcBadge.innerHTML = `<span class="badge">${esc(src)}</span>`;
+  }
+
+  if (fr.action) {
+    const statusHtml = fr.action_ok
+      ? `<span class="badge ok">OK</span>`
+      : `<span class="badge fail">FAIL: ${esc(fr.action_reason || "error")}</span>`;
+    document.getElementById("actionSummary").innerHTML =
+      `${statusHtml} ${esc(JSON.stringify(fr.action))}`;
+    document.getElementById("actionResult").textContent =
+      `Tick delta: +${fr.tick_delta} | Result: ${JSON.stringify((fr.action_result && fr.action_result.details) || fr.action_result || {})}`;
+  } else {
+    document.getElementById("actionSummary").textContent = "Episode initial state";
+    document.getElementById("actionResult").textContent = "";
+  }
+
+  // System 1 telemetry
+  const s1Body = document.getElementById("s1Body");
+  const phaseBadge = document.getElementById("phaseBadge");
+  phaseBadge.textContent = dm.phase ? `phase: ${dm.phase}` : "";
+  if (dm.confidence != null || dm.escalation_gate) {
+    const gate = dm.escalation_gate || {};
+    const conf = dm.confidence != null ? dm.confidence : (gate.confidence || 0);
+    const margin = dm.top1_top2_margin != null ? dm.top1_top2_margin : (gate.top1_top2_margin || 0);
+    const stuck = dm.stuck_prob != null ? dm.stuck_prob : (gate.stuck_prob || 0);
+    const stuckFlag = dm.stuck_or_looping || gate.is_stuck;
+    s1Body.innerHTML = `
+      <div class="bar-row"><span class="bar-label">S1 Confidence</span>
+        <div class="bar-track"><div class="bar-fill ${conf >= (gate.confidence_threshold||0.55) ? 'ok' : 'warn'}" style="width:${(conf*100).toFixed(1)}%"></div></div>
+        <span class="mono">${(conf*100).toFixed(1)}%</span></div>
+      <div class="bar-row"><span class="bar-label">Top1-Top2 Margin</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${(margin*100).toFixed(1)}%"></div></div>
+        <span class="mono">${(margin*100).toFixed(1)}%</span></div>
+      <div class="bar-row"><span class="bar-label">Stuck (noul)</span>
+        <div class="bar-track"><div class="bar-fill ${stuckFlag ? 'err' : 'ok'}" style="width:${(stuck*100).toFixed(1)}%"></div></div>
+        <span class="mono">${(stuck*100).toFixed(1)}% ${stuckFlag ? '(STUCK)' : ''}</span></div>
+      <div class="muted">S1 top: ${esc(dm.system1_top_choice || dm.selected_key || "-")} | S1 lat: ${esc(dm.s1_latency_ms ?? "-")}ms | S2 lat: ${esc(dm.s2_latency_ms ?? dm.chat_latency_ms ?? "-")}ms</div>
+    `;
+  } else {
+    s1Body.innerHTML = `<div class="muted">No System 1 telemetry on this step.</div>`;
+  }
+
+  // Inventory & Production
+  document.getElementById("tickInfo").textContent = `Tick ${fr.tick}`;
+  const invEntries = Object.entries(fr.inventory || {});
+  document.getElementById("invPills").innerHTML = invEntries.length
+    ? invEntries.map(([k, v]) => `<span class="pill">${esc(k)}: <b>${v}</b></span>`).join("")
+    : `<span class="muted">(empty)</span>`;
+  const prodEntries = Object.entries(fr.produced || {});
+  document.getElementById("prodPills").innerHTML = prodEntries.length
+    ? prodEntries.map(([k, v]) => `<span class="pill">${esc(k)}: <b>${v}</b></span>`).join("")
+    : `<span class="muted">(none)</span>`;
+  const ms = fr.milestones || [];
+  document.getElementById("milestoneList").textContent = ms.length ? ms.join("\n") : "(none yet)";
+
+  // AI Notes & Coords
+  const aiNotes = fr.ai_notes || "";
+  const planNotes = fr.plan_notes || [];
+  const notesText = aiNotes.trim()
+    ? aiNotes
+    : (planNotes.length ? "[plan_notes]\n" + planNotes.map((n, i) => `${i+1}. ${n}`).join("\n") : "(empty — AI has not written notes yet)");
+  document.getElementById("notesBody").textContent = notesText;
+  const aiCoords = fr.ai_coords || {};
+  const coordKeys = Object.keys(aiCoords);
+  document.getElementById("coordCount").textContent = `${coordKeys.length} AI coords`;
+  document.getElementById("coordsBody").textContent = coordKeys.length
+    ? JSON.stringify(aiCoords, null, 2)
+    : "(no AI-recorded coords.json entries)";
+
+  // Python runs
+  const pyRuns = fr.python_runs || [];
+  document.getElementById("pyCount").textContent = `${pyRuns.length} run(s)`;
+  const pyBody = document.getElementById("pyBody");
+  if (!pyRuns.length) {
+    pyBody.innerHTML = `<span class="muted">No Python runs in this step.</span>`;
+  } else {
+    pyBody.innerHTML = pyRuns.map((r, i) => `
+      <div style="margin-bottom:8px;">
+        <div class="muted">#${i+1} rc=${esc(r.returncode)} (${esc(r.elapsed_ms)}ms)${r.timed_out ? " [TIMEOUT]" : ""}</div>
+        <div class="code-box mono">${esc(r.code || "")}</div>
+        ${r.stdout ? `<div class="code-box mono" style="margin-top:3px;color:#7ee7a7;">stdout:\n${esc(r.stdout)}</div>` : ""}
+        ${r.stderr ? `<div class="code-box mono" style="margin-top:3px;color:#f58b8b;">stderr:\n${esc(r.stderr)}</div>` : ""}
+      </div>
+    `).join("");
+  }
+
+  // Reasoning
+  const rText = fr.reasoning_content || "";
+  document.getElementById("thinkInfo").textContent = rText ? `${rText.length} chars` : "";
+  document.getElementById("reasoningBody").textContent =
+    rText || "No reasoning content for this step.";
+}
+
+function renderAll() {
+  const fr = frames[currentIdx];
+  updateCameraForFrame(fr);
+  drawMap(fr);
+  renderRightPane(fr);
+}
+
+function setIndex(idx) {
+  currentIdx = Math.max(0, Math.min(frames.length - 1, idx));
+  renderAll();
+}
+
+function setPlay(state) {
+  playing = state;
+  document.getElementById("btnPlay").textContent = playing ? "Pause" : "Play";
+  document.getElementById("btnPlay").classList.toggle("active", playing);
+  lastTickMs = performance.now();
+}
+
+function loop(now) {
+  if (playing && frames.length > 1) {
+    const interval = 800 / speed;
+    if (now - lastTickMs >= interval) {
+      lastTickMs = now;
+      if (currentIdx < frames.length - 1) {
+        setIndex(currentIdx + 1);
+      } else {
+        setPlay(false);
+      }
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+document.getElementById("btnFirst").onclick = () => { setPlay(false); setIndex(0); };
+document.getElementById("btnPrev").onclick = () => { setPlay(false); setIndex(currentIdx - 1); };
+document.getElementById("btnPlay").onclick = () => {
+  if (!playing && currentIdx >= frames.length - 1) currentIdx = 0;
+  setPlay(!playing);
+};
+document.getElementById("btnNext").onclick = () => { setPlay(false); setIndex(currentIdx + 1); };
+document.getElementById("btnLast").onclick = () => { setPlay(false); setIndex(frames.length - 1); };
+scrubber.oninput = (e) => { setPlay(false); setIndex(parseInt(e.target.value, 10) || 0); };
+document.getElementById("speedSel").onchange = (e) => { speed = parseFloat(e.target.value) || 1.0; };
+document.getElementById("btnCamFollow").onclick = () => {
+  camMode = "follow";
+  document.getElementById("btnCamFollow").classList.add("active");
+  document.getElementById("btnCamFit").classList.remove("active");
+  renderAll();
+};
+document.getElementById("btnCamFit").onclick = () => {
+  camMode = "fit";
+  document.getElementById("btnCamFit").classList.add("active");
+  document.getElementById("btnCamFollow").classList.remove("active");
+  renderAll();
+};
+document.getElementById("btnZoomIn").onclick = () => { zoom = Math.min(40, zoom * 1.25); drawMap(frames[currentIdx]); };
+document.getElementById("btnZoomOut").onclick = () => { zoom = Math.max(1.5, zoom / 1.25); drawMap(frames[currentIdx]); };
+
+canvas.addEventListener("mousedown", (e) => {
+  dragging = true;
+  camMode = "manual";
+  document.getElementById("btnCamFollow").classList.remove("active");
+  document.getElementById("btnCamFit").classList.remove("active");
+  dragStartX = e.clientX; dragStartY = e.clientY;
+  dragCamX = camX; dragCamY = camY;
+});
+window.addEventListener("mousemove", (e) => {
+  if (!dragging) return;
+  camX = dragCamX - (e.clientX - dragStartX) / zoom;
+  camY = dragCamY - (e.clientY - dragStartY) / zoom;
+  drawMap(frames[currentIdx]);
+});
+window.addEventListener("mouseup", () => { dragging = false; });
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  zoom = Math.max(1.5, Math.min(40, zoom * (e.deltaY < 0 ? 1.15 : 0.87)));
+  drawMap(frames[currentIdx]);
+}, { passive: false });
+
+window.addEventListener("keydown", (e) => {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
+  if (e.code === "Space") { e.preventDefault(); document.getElementById("btnPlay").click(); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); document.getElementById("btnPrev").click(); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); document.getElementById("btnNext").click(); }
+  else if (e.key === "Home") { e.preventDefault(); document.getElementById("btnFirst").click(); }
+  else if (e.key === "End") { e.preventDefault(); document.getElementById("btnLast").click(); }
+});
+window.addEventListener("resize", () => drawMap(frames[currentIdx]));
+
+fitCameraToBounds();
+renderAll();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

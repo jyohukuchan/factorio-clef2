@@ -1,0 +1,4 @@
+# Core harness uses only the Python 3.10+ standard library.
+# Optional dependencies for MP4 rendering and tests:
+Pillow>=10.0
+pytest>=7.4

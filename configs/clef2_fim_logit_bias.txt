@@ -1,0 +1,6 @@
+# Clef-2 FIM suppression logit bias table for shelf --logit-bias-file
+# Source model: Clef-2 (vocab_size=248320)
+248060: -100  # <|fim_prefix|>
+248061: -100  # <|fim_middle|>
+248062: -100  # <|fim_suffix|>
+248063: -100  # <|fim_pad|>

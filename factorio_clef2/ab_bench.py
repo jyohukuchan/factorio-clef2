@@ -1,0 +1,1067 @@
+"""Fixed-seed A/B benchmark runner CLI for Factorio 2.1.25 (Clef-2 System1 / Hybrid / Qwen4 Chat / RuleBased).
+
+Runs combinations of `(policy, observation_formatter, memory_harness)` on the same fixed seed
+(e.g., `seed=12345` freeplay smelting/automation or `base/supply` scenario) and aggregates
+milestones, steps, elapsed game ticks, LLM/System1 latencies, input/output tokens, error rate,
+and stuck detections into JSON and Markdown comparison tables.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from .env import FactorioEnv, FactorioEnvConfig
+from .factorio_recipes import is_drill_feeding_furnace
+from .mock_server import MockSystemOneServer
+from .runner import (
+    AgentRunner,
+    Clef2OpenAIPolicy,
+    Clef2PolicyConfig,
+    Clef2SystemOnePolicy,
+    CompactJsonFormatter,
+    DiffAndGridFormatter,
+    MemoryHarness,
+    ObservationFormatter,
+    OpenAIChatPolicy,
+    PersistentEntityRegistryMemory,
+    Policy,
+    RuleBasedPolicy,
+    SlidingWindowMemory,
+    SummaryScratchpadMemory,
+)
+from .workspace import AIWorkspaceMemory
+
+
+@dataclass(frozen=True)
+class BenchmarkTaskSpec:
+    name: str
+    goal: str
+    mode: str  # "freeplay" | "scenario"
+    scenario: str
+    seed: int
+    starting_items: str
+    game_speed: float
+    max_steps: int
+    stop_condition: Callable[[dict[str, Any]], bool]
+
+
+@dataclass(frozen=True)
+class ABVariantSpec:
+    label: str
+    policy_type: str  # "clef2_system1" | "clef2_hybrid" | "openai_chat" | "rule_based"
+    formatter_type: str = "compact_json"  # "compact_json" | "diff_and_grid"
+    memory_type: str = "summary_scratchpad"  # "sliding_window" | "summary_scratchpad"
+    base_url: str = "http://127.0.0.1:8000"
+    model: str = "Cloudflare/clef-2"
+    systemone_base_url: str | None = None
+    systemone_model: str | None = None
+    api_key: str = field(default="EMPTY", repr=False)
+    confidence_threshold: float = 0.60
+    confidence_margin_threshold: float = 0.0
+    stuck_threshold: float = 0.70
+    max_candidates: int = 16
+    temperature: float = 0.0
+    max_tokens: int = 256
+    enable_thinking: bool | None = None
+    presence_penalty: float | None = None
+    reasoning_close_mode: str | None = None
+    reserve_answer_tokens: bool | None = None
+    answer_reserve_tokens: int | None = None
+    post_thinking: dict[str, Any] | None = None
+    candidate_constrained: bool = False
+    enable_workspace_tools: bool = False
+    max_tool_turns: int = 3
+    use_ai_coords: bool = False
+    timeout: float = 60.0
+    policy_factory: Callable[[], Policy] | None = None
+
+
+def _entity_has_fuel_or_working(entity: Mapping[str, Any]) -> bool:
+    """Return True if a burner entity currently holds fuel, has burning energy, or is working."""
+    if str(entity.get("status") or "") == "working":
+        return True
+    if int(entity.get("fuel_count") or 0) > 0:
+        return True
+    if float(entity.get("burner_fuel_j") or 0.0) > 0.0:
+        return True
+    invs = entity.get("inventories") or {}
+    fuel_inv = invs.get("fuel") or {}
+    return sum(int(v) for v in fuel_inv.values()) > 0
+
+
+def find_connected_iron_smelt_pairs(state: Mapping[str, Any]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Return `(drill, furnace)` pairs where a burner-mining-drill on iron-ore feeds directly into a stone-furnace."""
+    entities = [e for e in (state.get("nearby_entities") or []) if isinstance(e, Mapping)]
+    drills = [dict(e) for e in entities if e.get("name") == "burner-mining-drill"]
+    furnaces = [dict(e) for e in entities if e.get("name") == "stone-furnace"]
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for d in drills:
+        mt = d.get("mining_target")
+        if mt is not None and str(mt) != "iron-ore":
+            continue
+        for f in furnaces:
+            if is_drill_feeding_furnace(d, f):
+                pairs.append((d, f))
+    return pairs
+
+
+def is_auto_smelt_chain_complete(state: Mapping[str, Any], *, min_iron_plates: int = 5) -> bool:
+    """Strict Tier 3 completion check: connected iron drill->furnace chain, both fueled/working, >=5 iron-plate."""
+    pairs = find_connected_iron_smelt_pairs(state)
+    if not pairs:
+        return False
+    active_pairs = [
+        (d, f)
+        for d, f in pairs
+        if _entity_has_fuel_or_working(d) and _entity_has_fuel_or_working(f)
+    ]
+    if not active_pairs:
+        return False
+
+    produced_plates = int(((state.get("production_stats") or {}).get("produced") or {}).get("iron-plate", 0))
+    inv_plates = int(((state.get("agent") or {}).get("inventory") or {}).get("iron-plate", 0))
+    furnace_out_plates = sum(
+        int((((f.get("inventories") or {}).get("output") or {}).get("iron-plate", 0)))
+        for _d, f in active_pairs
+    )
+    return max(produced_plates, inv_plates + furnace_out_plates) >= int(min_iron_plates)
+
+
+def is_red_science_complete(state: Mapping[str, Any], *, min_packs: int = 2) -> bool:
+    """Strict Tier 4 completion check: iron+copper smelted, >=1 fueled burner-mining-drill, >=2 red science."""
+    produced = (state.get("production_stats") or {}).get("produced") or {}
+    inv = (state.get("agent") or {}).get("inventory") or {}
+
+    packs = max(
+        int(produced.get("automation-science-pack", 0)),
+        int(inv.get("automation-science-pack", 0)),
+    )
+    if packs < int(min_packs):
+        return False
+    has_iron = int(produced.get("iron-plate", 0)) >= 1 or int(inv.get("iron-plate", 0)) >= 1
+    has_copper = int(produced.get("copper-plate", 0)) >= 1 or int(inv.get("copper-plate", 0)) >= 1
+    if not (has_iron and has_copper):
+        return False
+
+    nearby_fueled_drill = any(
+        isinstance(e, Mapping)
+        and e.get("name") == "burner-mining-drill"
+        and _entity_has_fuel_or_working(e)
+        for e in (state.get("nearby_entities") or [])
+    )
+    force_summary = state.get("force_entity_summary") or {}
+    force_fueled_drill = int(((force_summary.get("burner-mining-drill") or {}).get("fueled", 0))) >= 1
+    return nearby_fueled_drill or force_fueled_drill
+
+
+def _has_force_entity(state: Mapping[str, Any], name: str, *, require_fueled: bool = False) -> bool:
+    nearby = [
+        e for e in (state.get("nearby_entities") or [])
+        if isinstance(e, Mapping) and e.get("name") == name
+    ]
+    if require_fueled:
+        if any(_entity_has_fuel_or_working(e) for e in nearby):
+            return True
+        summary_entry = ((state.get("force_entity_summary") or {}).get(name) or {})
+        return int(summary_entry.get("fueled", 0)) >= 1 or int(summary_entry.get("working", 0)) >= 1
+    if nearby:
+        return True
+    summary_entry = ((state.get("force_entity_summary") or {}).get(name) or {})
+    return int(summary_entry.get("count", 0)) >= 1
+
+
+def _tech_is_researched(state: Mapping[str, Any], tech_name: str) -> bool:
+    for entry in (state.get("tech_tree") or []):
+        if isinstance(entry, Mapping) and entry.get("name") == tech_name:
+            return bool(entry.get("researched"))
+    return False
+
+
+def is_steam_lab_complete(state: Mapping[str, Any]) -> bool:
+    """Strict Tier 5 completion check: steam power chain + powered lab + automation research active/progressing."""
+    for ent_name in ("offshore-pump", "steam-engine", "small-electric-pole", "lab"):
+        if not _has_force_entity(state, ent_name):
+            return False
+    if not _has_force_entity(state, "boiler", require_fueled=True):
+        return False
+
+    research = state.get("research") or {}
+    cur_res = research.get("current")
+    res_prog = float(research.get("progress") or 0.0)
+    auto_done = _tech_is_researched(state, "automation")
+
+    if not (auto_done or cur_res == "automation"):
+        return False
+
+    nearby = [e for e in (state.get("nearby_entities") or []) if isinstance(e, Mapping)]
+    engines = [e for e in nearby if e.get("name") == "steam-engine"]
+    labs = [e for e in nearby if e.get("name") == "lab"]
+
+    # Verify electrical connection when both engine & lab are visible nearby
+    if engines and labs:
+        engine_nets = {
+            e.get("electric_network_id")
+            for e in engines
+            if e.get("electric_network_id") is not None
+        }
+        lab_nets = {
+            e.get("electric_network_id")
+            for e in labs
+            if e.get("electric_network_id") is not None
+        }
+        if engine_nets and lab_nets and not (engine_nets & lab_nets):
+            return False
+
+    lab_working = any(str(e.get("status") or "") == "working" for e in labs) or (
+        int(((state.get("force_entity_summary") or {}).get("lab") or {}).get("working", 0)) >= 1
+    )
+    lab_has_pack = any(
+        int((((e.get("inventories") or {}).get("input") or {}).get("automation-science-pack", 0))) >= 1
+        for e in labs
+    )
+    if auto_done or res_prog > 0.0:
+        return True
+    return bool(lab_working and lab_has_pack)
+
+
+def build_task_spec(
+    task_name: str,
+    *,
+    seed: int = 12345,
+    max_steps: int = 30,
+    game_speed: float = 4.0,
+    target_plates: int = 1,
+    target_level: int = 2,
+) -> BenchmarkTaskSpec:
+    """Create a canonical Factorio benchmark task preset."""
+    if task_name == "freeplay_smelt":
+        return BenchmarkTaskSpec(
+            name="freeplay_smelt",
+            goal="Bootstrap smelting and produce iron-plate, then prepare for automation.",
+            mode="freeplay",
+            scenario="base/freeplay",
+            seed=seed,
+            starting_items="none",
+            game_speed=game_speed,
+            max_steps=max_steps,
+            stop_condition=lambda s: (
+                int((s.get("agent") or {}).get("inventory", {}).get("iron-plate", 0)) >= target_plates
+            ),
+        )
+    if task_name == "freeplay_automate":
+        return BenchmarkTaskSpec(
+            name="freeplay_automate",
+            goal="Bootstrap smelting, produce iron-plate, and build a burner-mining-drill for automation.",
+            mode="freeplay",
+            scenario="base/freeplay",
+            seed=seed,
+            starting_items="none",
+            game_speed=game_speed,
+            max_steps=max_steps,
+            stop_condition=lambda s: (
+                any(
+                    e.get("name") == "burner-mining-drill"
+                    for e in (s.get("nearby_entities") or [])
+                    if isinstance(e, Mapping)
+                )
+                or int((s.get("production_stats") or {}).get("produced", {}).get("iron-plate", 0))
+                >= max(10, target_plates)
+            ),
+        )
+    if task_name == "freeplay_drill_strict":
+        return BenchmarkTaskSpec(
+            name="freeplay_drill_strict",
+            goal=(
+                "Bootstrap smelting, produce at least 9 iron-plate and gather 5 stone, "
+                "craft a burner-mining-drill (requires 3 iron-gear-wheel, 1 stone-furnace, 3 iron-plate), "
+                "and place the burner-mining-drill on an ore patch."
+            ),
+            mode="freeplay",
+            scenario="base/freeplay",
+            seed=seed,
+            starting_items="none",
+            game_speed=game_speed,
+            max_steps=max_steps,
+            stop_condition=lambda s: any(
+                e.get("name") == "burner-mining-drill"
+                for e in (s.get("nearby_entities") or [])
+                if isinstance(e, Mapping)
+            ),
+        )
+    if task_name == "freeplay_auto_smelt_chain":
+        min_plates = max(5, int(target_plates)) if target_plates != 1 else 5
+        return BenchmarkTaskSpec(
+            name="freeplay_auto_smelt_chain",
+            goal=(
+                "Build a directional auto-smelting chain on iron-ore: "
+                "place a burner-mining-drill on the iron-ore patch, place a stone-furnace directly at "
+                "the drill's directional output drop tile (so ore drops directly into the furnace), "
+                "fuel BOTH the drill and the adjacent stone-furnace, and produce at least "
+                f"{min_plates} iron-plate."
+            ),
+            mode="freeplay",
+            scenario="base/freeplay",
+            seed=seed,
+            starting_items="none",
+            game_speed=game_speed,
+            max_steps=max_steps,
+            stop_condition=lambda s, mp=min_plates: is_auto_smelt_chain_complete(s, min_iron_plates=mp),
+        )
+    if task_name == "freeplay_red_science":
+        return BenchmarkTaskSpec(
+            name="freeplay_red_science",
+            goal=(
+                "Manage all 4 starter resources (iron-ore, copper-ore, coal, stone) and follow Factorio 2.1 "
+                "non-cheating trigger technologies shown in tech_tree: operate at least 1 fueled burner-mining-drill, "
+                "produce >=50 iron-plate (unlocks steam-power) and >=10 copper-plate (unlocks electronics), "
+                "craft 1 lab (unlocks automation-science-pack), and craft at least 2 automation-science-pack."
+            ),
+            mode="freeplay",
+            scenario="base/freeplay",
+            seed=seed,
+            starting_items="none",
+            game_speed=game_speed,
+            max_steps=max_steps,
+            stop_condition=lambda s: is_red_science_complete(s, min_packs=2),
+        )
+    if task_name == "freeplay_steam_lab":
+        return BenchmarkTaskSpec(
+            name="freeplay_steam_lab",
+            goal=(
+                "Complete the full Factorio 2.1 early-game steam power + research bootstrap without cheats: "
+                "unlock steam-power (50 iron-plate), electronics (10 copper-plate), and automation-science-pack "
+                "(craft 1 lab); craft automation-science-pack, offshore-pump, boiler, steam-engine, and "
+                "small-electric-pole (needs wood); place offshore-pump on water shoreline, connect fueled boiler -> "
+                "steam-engine -> small-electric-pole -> lab, insert automation-science-pack into the lab, "
+                "and start researching 'automation' with active research progress."
+            ),
+            mode="freeplay",
+            scenario="base/freeplay",
+            seed=seed,
+            starting_items="none",
+            game_speed=game_speed,
+            max_steps=max_steps,
+            stop_condition=is_steam_lab_complete,
+        )
+    if task_name == "base_supply":
+        if target_level <= 2:
+            stop_fn: Callable[[dict[str, Any]], bool] = lambda s: (
+                int((s.get("scenario_info") or {}).get("level") or 1) >= 2
+                or int(((s.get("scenario_info") or {}).get("delivered") or {}).get("stone", 0)) >= 15
+            )
+        else:
+            stop_fn = lambda s: int((s.get("scenario_info") or {}).get("level") or 1) >= target_level
+        return BenchmarkTaskSpec(
+            name="base_supply",
+            goal="Mine required resources and deliver them into the red delivery chests to complete supply levels.",
+            mode="scenario",
+            scenario="base/supply",
+            seed=seed,
+            starting_items="scenario",
+            game_speed=game_speed,
+            max_steps=max_steps,
+            stop_condition=stop_fn,
+        )
+    raise ValueError(f"Unknown task preset: {task_name!r}")
+
+
+def build_formatter(formatter_type: str) -> ObservationFormatter:
+    if formatter_type == "compact_json":
+        return CompactJsonFormatter()
+    if formatter_type == "diff_and_grid":
+        return DiffAndGridFormatter()
+    raise ValueError(f"Unsupported formatter_type: {formatter_type!r}")
+
+
+def build_memory(memory_type: str) -> MemoryHarness:
+    if memory_type == "sliding_window":
+        return SlidingWindowMemory(window_size=6)
+    if memory_type == "summary_scratchpad":
+        return SummaryScratchpadMemory(window_size=4)
+    if memory_type == "persistent_registry":
+        return PersistentEntityRegistryMemory(window_size=4)
+    if memory_type == "ai_workspace":
+        return AIWorkspaceMemory(window_size=4)
+    raise ValueError(f"Unsupported memory_type: {memory_type!r}")
+
+
+def _build_default_rule_policy(task_name: str) -> RuleBasedPolicy:
+    """Simple non-cheating scripted baseline for A/B reference runs."""
+    if task_name == "base_supply":
+        def supply_fn(state: dict[str, Any], _step: int, _hist: list[dict[str, Any]]) -> dict[str, Any] | None:
+            sc = state.get("scenario_info") or {}
+            inv = (state.get("agent") or {}).get("inventory") or {}
+            pos = (state.get("agent") or {}).get("position") or {"x": 0.0, "y": 0.0}
+            chests = sc.get("delivery_chests") or []
+            if any(c.get("contents") for c in chests):
+                return {"cmd": "wait_ticks", "ticks": 60}
+            req = int((sc.get("required") or {}).get("stone", 15))
+            deliv = int((sc.get("delivered") or {}).get("stone", 0))
+            need = max(0, req - deliv)
+            if need <= 0:
+                return None
+            have = int(inv.get("stone", 0))
+            if have < min(5, need):
+                return {"cmd": "mine_nearest", "resource_name": "stone", "count": min(5, need - have), "max_ticks": 1800}
+            nearest = min(
+                chests,
+                key=lambda c: (c["position"]["x"] - pos["x"]) ** 2 + (c["position"]["y"] - pos["y"]) ** 2,
+            )
+            dx = nearest["position"]["x"] - pos["x"]
+            dy = nearest["position"]["y"] - pos["y"]
+            if dx * dx + dy * dy > 81.0:
+                return {"cmd": "walk_to", "x": nearest["position"]["x"], "y": nearest["position"]["y"], "radius": 5.0}
+            return {
+                "cmd": "insert_item",
+                "unit_number": nearest["unit_number"],
+                "item": "stone",
+                "count": min(have, need),
+                "inventory_type": "chest",
+            }
+        return RuleBasedPolicy(fn=supply_fn, name="rule_based:supply")
+
+    def smelt_fn(state: dict[str, Any], _step: int, _hist: list[dict[str, Any]]) -> dict[str, Any] | None:
+        inv = (state.get("agent") or {}).get("inventory") or {}
+        pos = (state.get("agent") or {}).get("position") or {"x": 0.0, "y": 0.0}
+        furnaces = [e for e in (state.get("nearby_entities") or []) if e.get("name") == "stone-furnace"]
+        if furnaces:
+            f = furnaces[0]
+            invs = f.get("inventories") or {}
+            un = f["unit_number"]
+            if (invs.get("output") or {}).get("iron-plate", 0) > 0:
+                return {"cmd": "take_item", "unit_number": un, "item": "iron-plate", "count": 5, "inventory_type": "output"}
+            if f.get("status") == "working":
+                return {"cmd": "wait_ticks", "ticks": 240}
+            if not (invs.get("fuel") or {}) and inv.get("coal", 0) > 0:
+                return {"cmd": "insert_item", "unit_number": un, "item": "coal", "count": min(inv["coal"], 5), "inventory_type": "fuel"}
+            if not (invs.get("input") or {}) and inv.get("iron-ore", 0) > 0:
+                return {"cmd": "insert_item", "unit_number": un, "item": "iron-ore", "count": min(inv["iron-ore"], 5), "inventory_type": "input"}
+            return {"cmd": "wait_ticks", "ticks": 60}
+        if inv.get("stone", 0) < 5 and inv.get("stone-furnace", 0) < 1:
+            return {"cmd": "mine_nearest", "resource_name": "stone", "count": 5 - inv.get("stone", 0), "max_ticks": 1800}
+        if inv.get("iron-ore", 0) < 3:
+            return {"cmd": "mine_nearest", "resource_name": "iron-ore", "count": 3 - inv.get("iron-ore", 0), "max_ticks": 1800}
+        if inv.get("coal", 0) < 2:
+            return {"cmd": "mine_nearest", "resource_name": "coal", "count": 2 - inv.get("coal", 0), "max_ticks": 1800}
+        if inv.get("stone-furnace", 0) < 1:
+            return {"cmd": "craft", "recipe": "stone-furnace", "count": 1, "max_ticks": 600}
+        return {
+            "cmd": "place_entity",
+            "item": "stone-furnace",
+            "x": round(pos["x"] + 2.0, 2),
+            "y": round(pos["y"], 2),
+            "direction": "north",
+            "find_non_colliding": True,
+            "search_radius": 6,
+        }
+
+    return RuleBasedPolicy(fn=smelt_fn, name="rule_based:smelt")
+
+
+def build_policy(
+    variant: ABVariantSpec,
+    task: BenchmarkTaskSpec,
+    formatter: ObservationFormatter,
+) -> Policy:
+    if variant.policy_factory is not None:
+        return variant.policy_factory()
+    if variant.policy_type == "rule_based":
+        return _build_default_rule_policy(task.name)
+
+    cfg = Clef2PolicyConfig(
+        base_url=variant.base_url,
+        model=variant.model,
+        api_key=variant.api_key,
+        goal=task.goal,
+        use_systemone=variant.policy_type in {"clef2_system1", "clef2_hybrid", "clef2_openai"},
+        systemone_mode="system1" if variant.policy_type == "clef2_system1" else "hybrid",
+        systemone_base_url=variant.systemone_base_url,
+        systemone_model=variant.systemone_model,
+        confidence_threshold=variant.confidence_threshold,
+        confidence_margin_threshold=variant.confidence_margin_threshold,
+        stuck_threshold=variant.stuck_threshold,
+        max_candidates=variant.max_candidates,
+        strict_systemone_response=variant.policy_type in {"clef2_system1", "clef2_hybrid"},
+        temperature=variant.temperature,
+        max_tokens=variant.max_tokens,
+        enable_thinking=variant.enable_thinking,
+        presence_penalty=variant.presence_penalty,
+        reasoning_close_mode=variant.reasoning_close_mode,
+        reserve_answer_tokens=variant.reserve_answer_tokens,
+        answer_reserve_tokens=variant.answer_reserve_tokens,
+        post_thinking=variant.post_thinking,
+        candidate_constrained=variant.candidate_constrained,
+        enable_workspace_tools=variant.enable_workspace_tools or variant.memory_type == "ai_workspace",
+        max_tool_turns=variant.max_tool_turns,
+        use_ai_coords=variant.use_ai_coords or variant.memory_type == "ai_workspace",
+        timeout=variant.timeout,
+    )
+    if variant.policy_type == "openai_chat":
+        return OpenAIChatPolicy(cfg, formatter=formatter)
+    if variant.policy_type in {"clef2_system1", "clef2_hybrid"}:
+        return Clef2SystemOnePolicy(cfg, formatter=formatter)
+    if variant.policy_type == "clef2_openai":
+        return Clef2OpenAIPolicy(cfg, formatter=formatter)
+    raise ValueError(f"Unsupported policy_type: {variant.policy_type!r}")
+
+
+def extract_task_milestones(task_name: str, trajectory: Mapping[str, Any]) -> list[str]:
+    """Derive consistent task milestones from trajectory states & production stats."""
+    metrics = trajectory.get("metrics") or {}
+    produced = (metrics.get("production_stats") or {}).get("produced") or {}
+    final_inv = metrics.get("final_inventory") or {}
+    final_state = trajectory.get("final_state") or {}
+    entities = final_state.get("nearby_entities") or []
+    scenario = final_state.get("scenario") or {}
+    steps = trajectory.get("steps") or []
+
+    placed_items = {
+        (s.get("action") or {}).get("item")
+        for s in steps
+        if (s.get("action") or {}).get("cmd") == "place_entity"
+        and (s.get("action_result") or {}).get("ok") is True
+    }
+    entity_names = {e.get("name") for e in entities if isinstance(e, Mapping)}
+
+    milestones: list[str] = []
+    if task_name == "base_supply":
+        if produced.get("stone", 0) > 0 or final_inv.get("stone", 0) > 0:
+            milestones.append("mined_stone")
+        delivered_stone = int((scenario.get("delivered") or {}).get("stone", 0))
+        delivered_iron = int((scenario.get("delivered") or {}).get("iron-plate", 0))
+        level = int(scenario.get("level") or 1)
+        if delivered_stone > 0 or level >= 2:
+            milestones.append("delivered_stone")
+        if delivered_stone >= 15 or level >= 2:
+            milestones.append("supply_level_1_complete")
+        if level >= 2:
+            if produced.get("stone-furnace", 0) >= 1 or "stone-furnace" in placed_items or "stone-furnace" in entity_names:
+                milestones.append("l2_furnace_ready")
+            if produced.get("iron-plate", 0) >= 1 or final_inv.get("iron-plate", 0) >= 1:
+                milestones.append("l2_smelted_iron_plate")
+            if delivered_iron > 0 or level >= 3:
+                milestones.append("l2_delivered_iron_plate")
+            if level >= 3:
+                milestones.append("supply_level_2_complete")
+    else:
+        if produced.get("stone", 0) >= 5 or produced.get("stone-furnace", 0) >= 1:
+            milestones.append("gathered_stone")
+        if produced.get("iron-ore", 0) >= 1:
+            milestones.append("gathered_iron_ore")
+        if task_name in ("freeplay_red_science", "freeplay_steam_lab") and (
+            produced.get("copper-ore", 0) >= 1 or final_inv.get("copper-ore", 0) >= 1
+        ):
+            milestones.append("gathered_copper_ore")
+        if produced.get("coal", 0) >= 1:
+            milestones.append("gathered_coal")
+        if task_name == "freeplay_steam_lab" and (
+            produced.get("wood", 0) >= 1 or final_inv.get("wood", 0) >= 1
+        ):
+            milestones.append("gathered_wood")
+        if produced.get("stone-furnace", 0) >= 1 or "stone-furnace" in placed_items:
+            milestones.append("crafted_stone_furnace")
+        if "stone-furnace" in placed_items or "stone-furnace" in entity_names:
+            milestones.append("placed_stone_furnace")
+        if produced.get("iron-plate", 0) >= 1 or final_inv.get("iron-plate", 0) >= 1:
+            milestones.append("smelted_iron_plate")
+        if task_name in ("freeplay_red_science", "freeplay_steam_lab") and (
+            produced.get("copper-plate", 0) >= 1 or final_inv.get("copper-plate", 0) >= 1
+        ):
+            milestones.append("smelted_copper_plate")
+        if produced.get("burner-mining-drill", 0) >= 1 or "burner-mining-drill" in placed_items:
+            milestones.append("crafted_burner_mining_drill")
+        if "burner-mining-drill" in placed_items or "burner-mining-drill" in entity_names:
+            milestones.append("placed_burner_mining_drill")
+
+        if task_name == "freeplay_auto_smelt_chain":
+            # Check final_state and step snapshots for directional alignment & active chain
+            candidate_states: list[Mapping[str, Any]] = [final_state]
+            for s in steps:
+                snap = s.get("snapshot")
+                if isinstance(snap, Mapping):
+                    candidate_states.append(snap)
+            if any(find_connected_iron_smelt_pairs(st) for st in candidate_states):
+                milestones.append("drill_furnace_aligned")
+            if is_auto_smelt_chain_complete(final_state, min_iron_plates=5) or any(
+                is_auto_smelt_chain_complete(st, min_iron_plates=5) for st in candidate_states
+            ):
+                milestones.append("auto_smelt_chain_active")
+
+        if task_name in ("freeplay_red_science", "freeplay_steam_lab"):
+            fueled_drill = any(
+                isinstance(e, Mapping)
+                and e.get("name") == "burner-mining-drill"
+                and _entity_has_fuel_or_working(e)
+                for e in entities
+            ) or any(
+                isinstance(e, Mapping)
+                and e.get("name") == "burner-mining-drill"
+                and _entity_has_fuel_or_working(e)
+                for s in steps
+                for e in ((s.get("snapshot") or {}).get("nearby_entities") or [])
+            )
+            if fueled_drill:
+                milestones.append("fueled_burner_mining_drill")
+
+            all_snaps: list[Mapping[str, Any]] = [final_state] + [
+                s["snapshot"] for s in steps if isinstance(s.get("snapshot"), Mapping)
+            ]
+            if produced.get("copper-plate", 0) >= 10 or any(
+                _tech_is_researched(st, "electronics") for st in all_snaps
+            ):
+                milestones.append("unlocked_electronics")
+            if produced.get("iron-plate", 0) >= 50 or any(
+                _tech_is_researched(st, "steam-power") for st in all_snaps
+            ):
+                milestones.append("unlocked_steam_power")
+            if produced.get("lab", 0) >= 1 or final_inv.get("lab", 0) >= 1 or "lab" in placed_items:
+                milestones.append("crafted_lab")
+            if any(_tech_is_researched(st, "automation-science-pack") for st in all_snaps):
+                milestones.append("unlocked_red_science")
+
+            red_packs = max(
+                int(produced.get("automation-science-pack", 0)),
+                int(final_inv.get("automation-science-pack", 0)),
+            )
+            if red_packs >= 1:
+                milestones.append("crafted_red_science_1")
+            if task_name == "freeplay_red_science" and red_packs >= 2:
+                milestones.append("crafted_red_science_2")
+
+        if task_name == "freeplay_steam_lab":
+            if "offshore-pump" in placed_items or _has_force_entity(final_state, "offshore-pump"):
+                milestones.append("placed_offshore_pump")
+            if "boiler" in placed_items or _has_force_entity(final_state, "boiler"):
+                milestones.append("placed_boiler")
+            if _has_force_entity(final_state, "boiler", require_fueled=True):
+                milestones.append("fueled_boiler")
+            if "steam-engine" in placed_items or _has_force_entity(final_state, "steam-engine"):
+                milestones.append("placed_steam_engine")
+            if "small-electric-pole" in placed_items or _has_force_entity(final_state, "small-electric-pole"):
+                milestones.append("placed_small_electric_pole")
+            if "lab" in placed_items or _has_force_entity(final_state, "lab"):
+                milestones.append("placed_lab")
+            lab_inserted = any(
+                (s.get("action") or {}).get("cmd") == "insert_item"
+                and (s.get("action") or {}).get("item") == "automation-science-pack"
+                and (s.get("action_result") or {}).get("ok") is True
+                for s in steps
+            )
+            if lab_inserted:
+                milestones.append("inserted_science_into_lab")
+            final_res = final_state.get("research") or {}
+            started_auto = (
+                final_res.get("current") == "automation"
+                or _tech_is_researched(final_state, "automation")
+                or any(
+                    (s.get("action") or {}).get("cmd") == "start_research"
+                    and (s.get("action") or {}).get("tech_name") == "automation"
+                    and (s.get("action_result") or {}).get("ok") is True
+                    for s in steps
+                )
+            )
+            if started_auto:
+                milestones.append("started_automation_research")
+            if float(final_res.get("progress") or 0.0) > 0.0 or _tech_is_researched(final_state, "automation"):
+                milestones.append("research_progress_positive")
+
+    return milestones
+
+
+def summarize_trajectory(
+    label: str,
+    task_name: str,
+    trajectory: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Extract normalized A/B summary row from a single `AgentRunner` trajectory."""
+    hcfg = trajectory.get("harness_config") or {}
+    env_cfg = hcfg.get("environment") or {}
+    m = trajectory.get("metrics") or {}
+    milestones = extract_task_milestones(task_name, trajectory)
+
+    s1_calls = int(m.get("systemone_calls", 0))
+    chat_calls = int(m.get("chat_calls", 0))
+    s1_lat = float(m.get("systemone_latency_seconds", 0.0))
+    chat_lat = float(m.get("chat_latency_seconds", 0.0))
+
+    steps = int(m.get("steps_executed", 0))
+    succ = int(m.get("actions_succeeded", 0))
+    err_rate = m.get("error_rate")
+    if err_rate is None and steps > 0:
+        err_rate = round(1.0 - succ / steps, 4)
+
+    escalation_reasons: dict[str, int] = {}
+    for st in trajectory.get("steps") or []:
+        dm = st.get("decision_meta") or {}
+        if dm.get("decision_source") == "system2_fallback":
+            reason = str(dm.get("fallback_reason") or "fallback")
+            escalation_reasons[reason] = escalation_reasons.get(reason, 0) + 1
+
+    return {
+        "label": label,
+        "task": task_name,
+        "seed": env_cfg.get("seed"),
+        "policy": hcfg.get("policy"),
+        "formatter": hcfg.get("formatter"),
+        "memory": hcfg.get("memory"),
+        "termination_reason": trajectory.get("termination_reason"),
+        "termination_detail": trajectory.get("termination_detail"),
+        "goal_reached": trajectory.get("termination_reason") in {"stop_condition_met", "game_finished"},
+        "milestones": milestones,
+        "milestone_count": len(milestones),
+        "steps_executed": steps,
+        "elapsed_game_ticks": int(m.get("elapsed_game_ticks", 0)),
+        "episode_seconds": float(m.get("episode_seconds", 0.0)),
+        "mean_decision_ms": m.get("mean_decision_ms"),
+        "mean_systemone_ms": round(1000.0 * s1_lat / s1_calls, 3) if s1_calls > 0 else None,
+        "mean_chat_ms": round(1000.0 * chat_lat / chat_calls, 3) if chat_calls > 0 else None,
+        "systemone_calls": s1_calls,
+        "chat_calls": chat_calls,
+        "system1_accepts": int(m.get("system1_accepts", 0)),
+        "system2_fallbacks": int(m.get("system2_fallbacks", 0)),
+        "escalation_reasons": escalation_reasons,
+        "input_tokens": int(m.get("total_input_tokens", 0)),
+        "output_tokens": int(m.get("total_output_tokens", 0)),
+        "systemone_input_tokens": int(m.get("systemone_input_tokens", 0)),
+        "systemone_output_tokens": int(m.get("systemone_output_tokens", 0)),
+        "chat_input_tokens": int(m.get("chat_input_tokens", 0)),
+        "chat_output_tokens": int(m.get("chat_output_tokens", 0)),
+        "action_success_rate": m.get("action_success_rate"),
+        "error_rate": err_rate,
+        "invalid_outputs": int(m.get("invalid_outputs", 0)),
+        "stuck_detections": int(m.get("stuck_detections", 0)),
+    }
+
+
+def _fmt_opt(val: Any, suffix: str = "") -> str:
+    if val is None:
+        return "-"
+    if isinstance(val, float):
+        return f"{val:.2f}{suffix}"
+    return f"{val}{suffix}"
+
+
+def format_markdown_table(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Render A/B benchmark summary rows as a GitHub-Flavored Markdown comparison table."""
+    headers = [
+        "Variant",
+        "Formatter / Memory",
+        "Goal",
+        "Milestones",
+        "Steps",
+        "Ticks",
+        "S1 / S2 Calls",
+        "Mean Lat (S1 / Chat)",
+        "Tokens (In / Out)",
+        "Error Rate",
+        "Stuck",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        goal_str = "PASS" if r.get("goal_reached") else str(r.get("termination_reason", "-"))
+        ms_list = r.get("milestones") or []
+        ms_str = f"{r.get('milestone_count', len(ms_list))} ({', '.join(ms_list)})" if ms_list else "0"
+        calls_str = f"{r.get('systemone_calls', 0)} / {r.get('chat_calls', 0)}"
+        lat_str = f"{_fmt_opt(r.get('mean_systemone_ms'), 'ms')} / {_fmt_opt(r.get('mean_chat_ms'), 'ms')}"
+        tok_str = f"{r.get('input_tokens', 0)} / {r.get('output_tokens', 0)}"
+        err_val = r.get("error_rate")
+        err_str = f"{err_val * 100:.1f}%" if isinstance(err_val, (int, float)) else "-"
+        fmt_mem = f"{r.get('formatter', '-')} / {r.get('memory', '-')}"
+        cells = [
+            str(r.get("label", "-")),
+            fmt_mem,
+            goal_str,
+            ms_str,
+            str(r.get("steps_executed", 0)),
+            str(r.get("elapsed_game_ticks", 0)),
+            calls_str,
+            lat_str,
+            tok_str,
+            err_str,
+            str(r.get("stuck_detections", 0)),
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def run_ab_benchmark(
+    task: BenchmarkTaskSpec,
+    variants: Sequence[ABVariantSpec],
+    *,
+    save_trajectories_dir: str | Path | None = None,
+    out_json: str | Path | None = None,
+    out_md: str | Path | None = None,
+) -> dict[str, Any]:
+    """Execute all variants on the same fixed seed & task spec and return aggregated report."""
+    rows: list[dict[str, Any]] = []
+    trajectories: dict[str, dict[str, Any]] = {}
+
+    for variant in variants:
+        formatter = build_formatter(variant.formatter_type)
+        memory = build_memory(variant.memory_type)
+        policy = build_policy(variant, task, formatter)
+        env_cfg = FactorioEnvConfig(
+            mode=task.mode,
+            scenario=task.scenario,
+            seed=task.seed,
+            starting_items=task.starting_items,
+            enable_recycler=False,
+            pause_when_idle=True,
+            game_speed=task.game_speed,
+        )
+        save_path: Path | None = None
+        if save_trajectories_dir is not None:
+            safe_label = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in variant.label)
+            save_path = Path(save_trajectories_dir) / f"{task.name}_seed{task.seed}_{safe_label}.json"
+
+        with FactorioEnv(env_cfg) as env:
+            runner = AgentRunner(
+                env,
+                policy,
+                formatter=formatter,
+                memory=memory,
+                goal=task.goal,
+                max_steps=task.max_steps,
+                stop_condition=task.stop_condition,
+            )
+            traj = runner.run(reset=True, save_trajectory_path=save_path)
+        row = summarize_trajectory(variant.label, task.name, traj)
+        rows.append(row)
+        trajectories[variant.label] = traj
+
+    md_table = format_markdown_table(rows)
+    report = {
+        "task": {
+            "name": task.name,
+            "mode": task.mode,
+            "scenario": task.scenario,
+            "seed": task.seed,
+            "goal": task.goal,
+            "max_steps": task.max_steps,
+            "game_speed": task.game_speed,
+        },
+        "results": rows,
+        "markdown_table": md_table,
+    }
+
+    if out_json is not None:
+        p = Path(out_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if out_md is not None:
+        p = Path(out_md)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        header = (
+            f"# Factorio 2.1.25 A/B Comparison (`{task.name}`, `seed={task.seed}`)\n\n"
+            f"- **Goal**: {task.goal}\n"
+            f"- **Max Steps**: {task.max_steps}, **Game Speed**: {task.game_speed}x\n\n"
+        )
+        p.write_text(header + md_table + "\n", encoding="utf-8")
+
+    return report
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Fixed-seed Factorio 2.1.25 A/B benchmark CLI for Clef-2 /v1/systemone & OpenAI chat policies."
+    )
+    parser.add_argument(
+        "--task",
+        choices=(
+            "freeplay_smelt",
+            "freeplay_automate",
+            "freeplay_drill_strict",
+            "freeplay_auto_smelt_chain",
+            "freeplay_red_science",
+            "freeplay_steam_lab",
+            "base_supply",
+        ),
+        default="freeplay_smelt",
+        help="Benchmark task preset.",
+    )
+    parser.add_argument("--seed", type=int, default=12345, help="Fixed map generation seed.")
+    parser.add_argument("--max-steps", type=int, default=25, help="Maximum agent steps per episode.")
+    parser.add_argument("--game-speed", type=float, default=4.0, help="Headless Factorio game_speed.")
+    parser.add_argument("--target-plates", type=int, default=1, help="Target iron-plate count for freeplay_smelt.")
+    parser.add_argument("--target-level", type=int, default=2, help="Target supply level for base_supply (2=L1 complete, 3=L2 complete).")
+    parser.add_argument(
+        "--policies",
+        default="clef2_system1,clef2_hybrid,openai_chat",
+        help="Comma-separated policy types (clef2_system1,clef2_hybrid,openai_chat,rule_based).",
+    )
+    parser.add_argument(
+        "--formatters",
+        default="compact_json",
+        help="Comma-separated ObservationFormatter types (compact_json,diff_and_grid).",
+    )
+    parser.add_argument(
+        "--memories",
+        default="summary_scratchpad",
+        help="Comma-separated MemoryHarness types (sliding_window,summary_scratchpad,persistent_registry,ai_workspace).",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=os.environ.get("SHELF_OPENAI_URL", "http://127.0.0.1:8000"),
+        help="System2 / OpenAI chat server URL (defaults to $SHELF_OPENAI_URL or http://127.0.0.1:8000).",
+    )
+    parser.add_argument("--model", default="Qwen/Qwen4-35B-A3B", help="Chat model name.")
+    parser.add_argument(
+        "--systemone-base-url",
+        default=os.environ.get("SHELF_SYSTEMONE_URL"),
+        help="Optional separate Clef-2 /v1/systemone URL (defaults to $SHELF_SYSTEMONE_URL).",
+    )
+    parser.add_argument("--systemone-model", default="Cloudflare/clef-2", help="SystemOne model name.")
+    parser.add_argument("--api-key", default="EMPTY", help="Bearer API key.")
+    parser.add_argument("--confidence-threshold", type=float, default=0.60, help="Hybrid confidence gate threshold.")
+    parser.add_argument(
+        "--confidence-margin-threshold",
+        type=float,
+        default=0.0,
+        help="Hybrid Top1-Top2 probability margin threshold.",
+    )
+    parser.add_argument("--stuck-threshold", type=float, default=0.70, help="Hybrid stuck_or_looping noul threshold.")
+    parser.add_argument("--max-candidates", type=int, default=16, help="CandidateActionGenerator max candidates.")
+    parser.add_argument("--max-tokens", type=int, default=256, help="Max completion tokens for chat policy.")
+    parser.add_argument(
+        "--enable-thinking",
+        choices=("auto", "true", "false"),
+        default="auto",
+        help="Chat template thinking mode (auto=server default, true/false=explicit chat_template_kwargs).",
+    )
+    parser.add_argument(
+        "--presence-penalty",
+        type=float,
+        default=None,
+        help="OpenAI/shelf presence_penalty in [-2.0, 2.0] (preferred over hard reasoning_budget_tokens).",
+    )
+    parser.add_argument(
+        "--reasoning-close-mode",
+        choices=("soft", "hard"),
+        default=None,
+        help="shelf reasoning_close_mode ('soft' recommended).",
+    )
+    parser.add_argument(
+        "--reserve-answer-tokens",
+        action="store_true",
+        default=None,
+        help="Enable shelf reserve_answer_tokens=true for soft-close answer preservation without hard reasoning budget.",
+    )
+    parser.add_argument(
+        "--answer-reserve-tokens",
+        type=int,
+        default=None,
+        help="Optional shelf answer_reserve_tokens count when reserving answer tokens.",
+    )
+    parser.add_argument(
+        "--max-tool-turns",
+        type=int,
+        default=3,
+        help="Maximum System 2 AIWorkspace tool turns per step.",
+    )
+    parser.add_argument(
+        "--use-ai-coords",
+        action="store_true",
+        help="Generate distant walk_to candidates from AI-authored coords.json entries.",
+    )
+    parser.add_argument(
+        "--candidate-constrained",
+        action="store_true",
+        help="Constrain chat/System2 policies to select indexed legal candidates [0..K-1] + plan_note.",
+    )
+    parser.add_argument(
+        "--mock-server",
+        action="store_true",
+        help="Start an in-process local CPU mock /v1/systemone + /v1/chat/completions server.",
+    )
+    parser.add_argument("--out-json", default=None, help="Output path for JSON benchmark report.")
+    parser.add_argument("--out-md", default=None, help="Output path for Markdown comparison table.")
+    parser.add_argument("--save-trajectories-dir", default=None, help="Directory to save per-variant trajectories.")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    task = build_task_spec(
+        args.task,
+        seed=args.seed,
+        max_steps=args.max_steps,
+        game_speed=args.game_speed,
+        target_plates=args.target_plates,
+        target_level=args.target_level,
+    )
+    enable_thinking: bool | None = None
+    if args.enable_thinking == "true":
+        enable_thinking = True
+    elif args.enable_thinking == "false":
+        enable_thinking = False
+    policies = [p.strip() for p in args.policies.split(",") if p.strip()]
+    formatters = [f.strip() for f in args.formatters.split(",") if f.strip()]
+    memories = [m.strip() for m in args.memories.split(",") if m.strip()]
+
+    mock_srv: MockSystemOneServer | None = None
+    try:
+        base_url = args.base_url
+        s1_url = args.systemone_base_url
+        if args.mock_server:
+            mock_srv = MockSystemOneServer().start()
+            base_url = mock_srv.base_url
+            s1_url = mock_srv.base_url
+
+        variants: list[ABVariantSpec] = []
+        for p in policies:
+            for f in formatters:
+                for m in memories:
+                    label = p if (len(formatters) == 1 and len(memories) == 1) else f"{p}__{f}__{m}"
+                    variants.append(
+                        ABVariantSpec(
+                            label=label,
+                            policy_type=p,
+                            formatter_type=f,
+                            memory_type=m,
+                            base_url=base_url,
+                            model=args.model,
+                            systemone_base_url=s1_url,
+                            systemone_model=args.systemone_model,
+                            api_key=args.api_key,
+                            confidence_threshold=args.confidence_threshold,
+                            confidence_margin_threshold=args.confidence_margin_threshold,
+                            stuck_threshold=args.stuck_threshold,
+                            max_candidates=args.max_candidates,
+                            max_tokens=args.max_tokens,
+                            enable_thinking=enable_thinking,
+                            presence_penalty=args.presence_penalty,
+                            reasoning_close_mode=args.reasoning_close_mode,
+                            reserve_answer_tokens=args.reserve_answer_tokens,
+                            answer_reserve_tokens=args.answer_reserve_tokens,
+                            candidate_constrained=bool(args.candidate_constrained),
+                            max_tool_turns=args.max_tool_turns,
+                            use_ai_coords=bool(args.use_ai_coords) or m == "ai_workspace",
+                        )
+                    )
+
+        report = run_ab_benchmark(
+            task,
+            variants,
+            save_trajectories_dir=args.save_trajectories_dir,
+            out_json=args.out_json,
+            out_md=args.out_md,
+        )
+        print(report["markdown_table"])
+    finally:
+        if mock_srv is not None:
+            mock_srv.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

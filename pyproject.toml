@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "factorio-clef2"
+version = "0.1.0"
+description = "Clean-room JSON control mod, System 1 (Clef-2) + System 2 (Qwen4) agent harness, and 2D replay renderer for Factorio 2.1"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "jyohukuchan" }]
+dependencies = []
+
+[project.optional-dependencies]
+replay = ["Pillow>=10.0"]
+dev = ["pytest>=7.4", "Pillow>=10.0"]
+
+[tool.setuptools.packages.find]
+include = ["factorio_clef2*"]
+
+[tool.setuptools.package-data]
+factorio_clef2 = [
+    "scenario_observer.lua",
+    "mod/clef2_agent_0.1.0/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
