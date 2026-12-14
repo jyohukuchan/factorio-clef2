@@ -131,6 +131,8 @@ def normalize_state(raw: dict[str, Any]) -> dict[str, Any]:
     if isinstance(lar, dict) and isinstance(lar.get("details"), dict):
         if "blocking_entities" in lar["details"]:
             lar["details"]["blocking_entities"] = _lua_list(lar["details"].get("blocking_entities"))
+        if "blocking_obstacles" in lar["details"]:
+            lar["details"]["blocking_obstacles"] = _lua_list(lar["details"].get("blocking_obstacles"))
 
     agent = state.get("agent")
     if isinstance(agent, dict):

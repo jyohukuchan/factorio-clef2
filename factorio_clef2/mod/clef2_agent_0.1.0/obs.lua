@@ -45,12 +45,18 @@ local CORE_EARLY_TECHS = {
   "electronics",
   "automation-science-pack",
   "automation",
+  "logistic-science-pack",
   "logistics",
   "electric-mining-drill",
+  "steel-processing",
+  "landfill",
+  "circuit-network",
+  "toolbelt",
+  "automation-2",
+  "fast-inserter",
   "radar",
   "lamp",
-  "gun-turret",
-  "steel-processing"
+  "gun-turret"
 }
 
 local WATER_TILE_NAMES = {
@@ -644,7 +650,7 @@ function obs.collect_force_entity_summary(surface, force, agent_unit_number)
 end
 
 function obs.collect_tech_tree(force, prod_stats, max_entries)
-  local limit = max_entries or 10
+  local limit = max_entries or 16
   local produced = (prod_stats and prod_stats.produced) or {}
   local entries = {}
   local seen = {}
@@ -774,11 +780,30 @@ function obs.collect_tech_tree(force, prod_stats, max_entries)
     end
   end
 
-  local tech_prio = {
-    ["automation"] = 1,
-    ["logistics"] = 2,
-    ["electric-mining-drill"] = 3,
-  }
+  local green_unlocked = force.technologies["logistic-science-pack"]
+    and force.technologies["logistic-science-pack"].researched
+  local tech_prio
+  if green_unlocked then
+    tech_prio = {
+      ["automation"] = 1,
+      ["landfill"] = 2,
+      ["circuit-network"] = 3,
+      ["toolbelt"] = 4,
+      ["automation-2"] = 5,
+      ["logistics-2"] = 6,
+      ["steel-processing"] = 7,
+      ["logistics"] = 8,
+      ["electric-mining-drill"] = 9,
+    }
+  else
+    tech_prio = {
+      ["automation"] = 1,
+      ["logistic-science-pack"] = 2,
+      ["logistics"] = 3,
+      ["electric-mining-drill"] = 4,
+      ["steel-processing"] = 5,
+    }
+  end
   table.sort(available_techs, function(a, b)
     local pa = tech_prio[a] or 99
     local pb = tech_prio[b] or 99
@@ -852,10 +877,16 @@ local function scan_water_at_radius(surface, force, origin, radius)
     return a.y < b.y
   end)
 
-  local spots = {}
+  local dir_inland_vec = {
+    [defines.direction.north] = {0, 1},
+    [defines.direction.south] = {0, -1},
+    [defines.direction.east] = {-1, 0},
+    [defines.direction.west] = {1, 0},
+  }
+  local raw_spots = {}
   local checked = 0
   for _, lc in ipairs(land_candidates) do
-    if #spots >= 4 or checked >= 96 then break end
+    if #raw_spots >= 12 or checked >= 96 then break end
     checked = checked + 1
     for _, dir in ipairs(CARDINAL_DIRS) do
       local ok_place = surface.can_place_entity{
@@ -866,15 +897,77 @@ local function scan_water_at_radius(surface, force, origin, radius)
         build_check_type = defines.build_check_type.manual
       }
       if ok_place then
-        spots[#spots + 1] = {
+        local iv = dir_inland_vec[dir] or {1, 0}
+        local cx = lc.x + iv[1] * 3.0
+        local cy = lc.y + iv[2] * 3.0
+        local obs_list = surface.find_entities_filtered{
+          position = {x = cx, y = cy},
+          radius = 4.0,
+          type = {"tree", "simple-entity"}
+        }
+        local obs_cnt = 0
+        for _, oe in ipairs(obs_list) do
+          if oe.valid and oe.minable_flag then
+            obs_cnt = obs_cnt + 1
+          end
+        end
+        -- Check whether a flush boiler + steam-engine footprint inland is clear of water/obstacles
+        local bpos, bdir, epos, edir
+        if dir == defines.direction.west then
+          bpos = {x = lc.x + 2.0, y = lc.y - 0.5}; bdir = defines.direction.north
+          epos = {x = lc.x + 2.0, y = lc.y - 4.0}; edir = defines.direction.north
+        elseif dir == defines.direction.east then
+          bpos = {x = lc.x - 2.0, y = lc.y - 0.5}; bdir = defines.direction.north
+          epos = {x = lc.x - 2.0, y = lc.y - 4.0}; edir = defines.direction.north
+        elseif dir == defines.direction.north then
+          bpos = {x = lc.x + 0.5, y = lc.y + 2.0}; bdir = defines.direction.east
+          epos = {x = lc.x + 4.0, y = lc.y + 2.0}; edir = defines.direction.east
+        else
+          bpos = {x = lc.x + 0.5, y = lc.y - 2.0}; bdir = defines.direction.east
+          epos = {x = lc.x + 4.0, y = lc.y - 2.0}; edir = defines.direction.east
+        end
+        local boiler_open = surface.can_place_entity{
+          name = "boiler", position = bpos, direction = bdir, force = force,
+          build_check_type = defines.build_check_type.manual_ghost
+        }
+        local engine_open = boiler_open and surface.can_place_entity{
+          name = "steam-engine", position = epos, direction = edir, force = force,
+          build_check_type = defines.build_check_type.manual_ghost
+        }
+        raw_spots[#raw_spots + 1] = {
           x = round2(lc.x),
           y = round2(lc.y),
           direction = DIR_NAMES[dir] or tostring(dir),
-          distance = round2(math.sqrt(lc.d2))
+          distance = round2(math.sqrt(lc.d2)),
+          inland_obstacles = obs_cnt,
+          inland_open = (engine_open == true and obs_cnt == 0),
+          _boiler_open = (boiler_open == true and obs_cnt == 0)
         }
         break
       end
     end
+  end
+
+  table.sort(raw_spots, function(a, b)
+    if a.inland_open ~= b.inland_open then return a.inland_open end
+    if a._boiler_open ~= b._boiler_open then return a._boiler_open end
+    if a.inland_obstacles ~= b.inland_obstacles then return a.inland_obstacles < b.inland_obstacles end
+    if a.distance ~= b.distance then return a.distance < b.distance end
+    if a.x ~= b.x then return a.x < b.x end
+    return a.y < b.y
+  end)
+
+  local spots = {}
+  for i = 1, math.min(#raw_spots, 4) do
+    local s = raw_spots[i]
+    spots[i] = {
+      x = s.x,
+      y = s.y,
+      direction = s.direction,
+      distance = s.distance,
+      inland_obstacles = s.inland_obstacles,
+      inland_open = s.inland_open
+    }
   end
 
   return {
@@ -1016,7 +1109,7 @@ function obs.build_state(params)
   )
 
   local prod_stats = obs.collect_production_stats(force, surface)
-  local tech_tree, available_technologies = obs.collect_tech_tree(force, prod_stats, 10)
+  local tech_tree, available_technologies = obs.collect_tech_tree(force, prod_stats, 16)
   local water_radius = tonumber(params.water_radius)
   if not water_radius then
     if params.resource_radius ~= nil then

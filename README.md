@@ -8,7 +8,7 @@ Factorio 2.1 ヘッドレス環境をクリーンルーム自作 Lua Mod と JSO
 
 ## 主な特徴
 
-- **クリーンルーム自作 Lua Mod（`clef2_agent`）**: RCON `/clef2` 経由の構造化 JSON 観測と、無チートな `on_tick` 行動プリミティブ（移動・採掘・クラフト・向き指定配置・搬出入・研究・待機）を提供。
+- **クリーンルーム自作 Lua Mod（`clef2_agent`）**: RCON `/clef2` 経由の構造化 JSON 観測と、無チートな `on_tick` 行動プリミティブ（移動・採掘・自然障害物伐採 `clear_obstacles`・クラフト・向き指定配置＋自己衝突自動退避・搬出入・研究・待機）を提供。
 - **System 1 × System 2 ハイブリッド制御**:
   - **System 1 (`Clef-2` `/v1/systemone`)**: 0 出力トークン・250〜500 ms 帯で合法候補行動の即断とスタック検知を担当。
   - **System 2 (`Qwen4` OpenAI 互換 API)**: 低確信・スタック時のみ起動し、AI 自身のワークスペース（`notes.md` / `coords.json`）とサンドボックス Python 計算機（レシピ原価・採掘機排出座標・蒸気発電レイアウト検算）で計画立案。
@@ -31,7 +31,7 @@ flowchart LR
 
 ---
 
-## 到達マイルストーン（Tier 1〜Tier 6・実機 `seed=12345`）
+## 到達マイルストーン（Tier 1〜Tier 7・実機 `seed=12345` / `99999`）
 
 無チートキャラクター・固定シード・AI 自作ワークスペース（ハーネス自動座標収集なし）での検証結果サマリーです。
 
@@ -41,8 +41,9 @@ flowchart LR
 | **Tier 2** | `freeplay_drill_strict` | 鉄鉱床上に採掘機を設置・燃料投入・稼働 | **PASS**（27 st / 38,551 out / 0.0% err） | **PASS**（29 st / **18,470 out** / 0.0% err） | 全バリアント 100% PASS・AI 自身が `coords.json` で遠方帰還 |
 | **Tier 3** | `freeplay_auto_smelt_chain` | 採掘機→隣接炉へ直接搬入する自動製錬チェーン | **PASS**（49 st / 112,679 out / 6.1% err） | **PASS**（**33 st / 30,783 out / 0.0% err**） | Hybrid が単独思考比で **出力 tok -72.7%・実時間 -67.8%・エラー 0%** |
 | **Tier 4** | `freeplay_red_science` | 採掘機稼働＋3段階トリガー技術解放＋`lab`＋赤サイエンスパック×2 | **PASS**（**32 st / 17 ms / 66,866 out / 3.1% err**） | **PASS**（**55 st / 16 ms / 84,906 out / 5.5% err**） | **両系統 100% PASS**・`mining_target_obstructed` **0 件完治**・全 3 トリガー技術解放 |
-| **Tier 5** | `freeplay_steam_lab` | 蒸気発電設備一式＋研究所通電＋`automation` 研究進行 | **PASS**（`seed=99999`: **68 st / 21 ms / 0.0% err**、`seed=12345`: 21 ms 到達） | 20 ms 到達（`seed=12345`: `offshore-pump` 稼働・研究開始・出力 tok **-29.5%**） | 自己衝突自動退避（Step 43 `steam-engine` 6t 回避）＋流体/電力診断観測＋遠方水辺探索により **Tier 5 初完全 PASS** |
-| **Tier 6** | `freeplay_red_science_auto` | 蒸気発電＋通電 `assembling-machine-1`（赤パック自動生産）＋インサータ供給＋研究進行 | **PASS**（`seed=99999`: **131 st / 28 ms / 0.0% err**、`seed=12345`: 22 ms 到達） | ハーネス・幾何計算・終了判定・テスト完備 | `automation` 完遂→通電組立機＋インサータ→研究所自動供給→`logistics` 47% 到達で **Tier 6 初完全 PASS**（`--parallel 4` 1 GPU 同時計測） |
+| **Tier 5** | `freeplay_steam_lab` | 蒸気発電設備一式＋研究所通電＋`automation` 研究進行 | **2/2 シード PASS**（`99999`: **68 st / 0.0% err**、`12345`: **75 st / 22 ms**） | 20 ms 到達（`seed=12345`: `offshore-pump` 稼働・研究開始・出力 tok **-29.5%**） | 自己衝突自動退避＋流体/電力診断＋開けた水辺優先・自然障害物伐採 `clear_obstacles` により **2/2 シード完全制覇** |
+| **Tier 6** | `freeplay_red_science_auto` | 蒸気発電＋通電 `assembling-machine-1`（赤パック自動生産）＋インサータ供給＋研究進行 | **2/2 シード PASS**（`99999`: **131 st / 28 ms / 0.0% err**、`12345`: **157 st / 29 ms / 2.5% err**） | ハーネス・幾何計算・終了判定・テスト完備 | `clear_obstacles` で木・`big-rock` 伐採→蒸気発電→赤パック自動ライン＋研究進行で **2/2 シード完全制覇** |
+| **Tier 7** | `freeplay_green_science_auto` | 蒸気発電＋通電組立機群（緑パック `logistic-science-pack`＋中間部品 `transport-belt`/`inserter`）＋インサータ供給＋緑研究進行 | **33 ms 到達**（`99999`: **0.4% err**, `logistic-science-pack` 75 赤研究完了・緑パック×6 生産・`landfill` **12% 進行**；`12345`: 26 ms / `logistic-science-pack` 40%） | ハーネス・静的レイアウト計算 (`green_science_auto_layout`)・終了判定・テスト完備 | 初挑戦で緑研究実進行・両組立機配置・インサータ接続まで到達（残課題は緑組立機への電柱 0.1 タイル届き不足のみ） |
 
 ---
 
@@ -55,8 +56,11 @@ flowchart LR
 - [`tier3_freeplay_auto_smelt_chain_seed12345_hybrid_v3.html`](examples/replays/tier3_freeplay_auto_smelt_chain_seed12345_hybrid_v3.html) — Tier 3 採掘機→炉 自動製錬チェーン（Hybrid v3 PASS・33 steps・エラー 0%）
 - [`tier4_freeplay_red_science_seed12345_qwen4.html`](examples/replays/tier4_freeplay_red_science_seed12345_qwen4.html) — Tier 4 赤サイエンスパック（Qwen4 単独 PASS・32 steps・全 3 トリガー技術解放）
 - [`tier4_freeplay_red_science_seed12345_hybrid_v3.html`](examples/replays/tier4_freeplay_red_science_seed12345_hybrid_v3.html) — Tier 4 赤サイエンスパック（Hybrid v3 PASS・55 steps・`mining_target_obstructed` 0 件）
-- [`tier5_freeplay_steam_lab_seed99999_qwen4.html`](examples/replays/tier5_freeplay_steam_lab_seed99999_qwen4.html) — Tier 5 蒸気発電＋研究所通電（Qwen4 単独 PASS・68 steps・エラー 0%・自己衝突自動退避作動）
-- [`tier6_freeplay_red_science_auto_seed99999_qwen4.html`](examples/replays/tier6_freeplay_red_science_auto_seed99999_qwen4.html) — Tier 6 赤パック自動生産ライン＋研究進行（Qwen4 単独 PASS・131 steps・28 マイルストーン・エラー 0%）
+- [`tier5_freeplay_steam_lab_seed99999_qwen4.html`](examples/replays/tier5_freeplay_steam_lab_seed99999_qwen4.html) — Tier 5 蒸気発電＋研究所通電（`seed=99999` Qwen4 単独 PASS・68 steps・エラー 0%・自己衝突自動退避作動）
+- [`tier5_freeplay_steam_lab_seed12345_qwen4.html`](examples/replays/tier5_freeplay_steam_lab_seed12345_qwen4.html) — Tier 5 蒸気発電＋研究所通電（`seed=12345` Qwen4 単独 PASS・75 steps・2/2 シード制覇）
+- [`tier6_freeplay_red_science_auto_seed99999_qwen4.html`](examples/replays/tier6_freeplay_red_science_auto_seed99999_qwen4.html) — Tier 6 赤パック自動生産ライン＋研究進行（`seed=99999` Qwen4 単独 PASS・131 steps・28 マイルストーン・エラー 0%）
+- [`tier6_freeplay_red_science_auto_seed12345_qwen4.html`](examples/replays/tier6_freeplay_red_science_auto_seed12345_qwen4.html) — Tier 6 赤パック自動生産ライン＋研究進行（`seed=12345` Qwen4 単独 PASS・157 steps・29 マイルストーン・木/岩伐採 `clear_obstacles` 作動・2/2 シード制覇）
+- [`tier7_freeplay_green_science_auto_seed99999_qwen4.html`](examples/replays/tier7_freeplay_green_science_auto_seed99999_qwen4.html) — Tier 7 緑パック自動生産ライン＋緑研究進行（`seed=99999` Qwen4 単独 33 マイルストーン・エラー 0.4%・`logistic-science-pack` 解放＆`landfill` 12% 進行）
 
 ---
 
@@ -93,7 +97,7 @@ pip install -e ".[dev]"
 # ユニットテストのみ（Factorio バイナリ不要・CPU のみ）
 pytest -q
 
-# Factorio 2.1 Headless 実機 E2E を含む全 81 テスト実行
+# Factorio 2.1 Headless 実機 E2E を含む全 86 テスト実行
 FACTORIO_BIN=/path/to/factorio/bin/x64/factorio pytest -q
 ```
 

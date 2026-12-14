@@ -351,22 +351,74 @@ local function boxes_overlap(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)
   return ax1 < bx2 and ax2 > bx1 and ay1 < by2 and ay2 > by1
 end
 
-local function collect_place_blockers(surface, req_pos)
+local function is_natural_minable_obstacle(entity)
+  if not entity or not entity.valid then return false end
+  if entity.type ~= "tree" and entity.type ~= "simple-entity" then return false end
+  if entity.force ~= game.forces.neutral then return false end
+  local props = entity.prototype.mineable_properties
+  if not entity.minable_flag or not props or not props.minable or props.required_fluid then
+    return false
+  end
+  return true
+end
+
+local function find_nearest_obstacle_in_area(surface, center, radius, origin, exclude_keys)
+  local found = surface.find_entities_filtered{
+    position = center,
+    radius = radius,
+    type = {"tree", "simple-entity"}
+  }
+  local best = nil
+  local best_d2 = math.huge
+  for _, e in ipairs(found) do
+    if is_natural_minable_obstacle(e) then
+      local p = e.position
+      local key = tile_pos_key(p)
+      if not (exclude_keys and exclude_keys[key]) then
+        local dx = p.x - origin.x
+        local dy = p.y - origin.y
+        local d2 = dx * dx + dy * dy
+        if d2 < best_d2 then
+          best_d2 = d2
+          best = e
+        end
+      end
+    end
+  end
+  return best, #found
+end
+
+local function collect_place_blockers(surface, req_pos, place_proto, dir)
   local blockers = {}
+  local obstacles = {}
+  local search_opts
+  if place_proto then
+    local ex1, ey1, ex2, ey2 = entity_rotated_collision_box(place_proto, req_pos, dir)
+    local pad = 0.65
+    search_opts = {area = {{ex1 - pad, ey1 - pad}, {ex2 + pad, ey2 + pad}}}
+  else
+    search_opts = {position = req_pos, radius = 2.5}
+  end
   local ok_blk, found_blk = pcall(function()
-    return surface.find_entities_filtered{
-      position = req_pos,
-      radius = 2.0
-    }
+    return surface.find_entities_filtered(search_opts)
   end)
   if ok_blk and found_blk then
     for _, be in ipairs(found_blk) do
-      if be.valid and be.type ~= "resource" and #blockers < 4 then
-        local tag = be.name
-        if be.unit_number then
-          tag = tag .. "#" .. tostring(be.unit_number)
+      if be.valid and be.type ~= "resource" then
+        if #blockers < 6 then
+          local tag = be.name
+          if be.unit_number then
+            tag = tag .. "#" .. tostring(be.unit_number)
+          end
+          blockers[#blockers + 1] = tag
         end
-        blockers[#blockers + 1] = tag
+        if is_natural_minable_obstacle(be) and #obstacles < 6 then
+          obstacles[#obstacles + 1] = {
+            name = be.name,
+            type = be.type,
+            position = {x = obs.round2(be.position.x), y = obs.round2(be.position.y)}
+          }
+        end
       end
     end
   end
@@ -377,7 +429,7 @@ local function collect_place_blockers(surface, req_pos)
   if ok_t and tile and tile.valid then
     tile_name = tile.name
   end
-  return blockers, tile_name
+  return blockers, tile_name, obstacles
 end
 
 local function is_blocked_only_by_character(surface, char, place_proto, req_pos, dir)
@@ -659,14 +711,18 @@ function actions.place_entity(char, params)
   end
 
   if not can_place then
-    local blockers, tile_name = collect_place_blockers(surface, req_pos)
-    return record_instant_result("place_entity", false, "failed", "cannot_place_entity", {
+    local blockers, tile_name, obstacles = collect_place_blockers(surface, req_pos, place_proto, dir)
+    local fail_details = {
       entity = entity_name,
       position = {x = obs.round2(req_pos.x), y = obs.round2(req_pos.y)},
       direction = obs.DIR_NAMES[dir] or tostring(dir),
       blocking_entities = blockers,
       tile = tile_name
-    })
+    }
+    if #obstacles > 0 then
+      fail_details.blocking_obstacles = obstacles
+    end
+    return record_instant_result("place_entity", false, "failed", "cannot_place_entity", fail_details)
   end
 
   local ok_p, reason_p, details_p = execute_place_now(char, item_name, entity_name, final_pos, dir, nil)
@@ -1329,6 +1385,57 @@ local function record_completed_hand_crafts(char, queued_crafts)
   end
 end
 
+function actions.start_clear_obstacles(char, params)
+  local x = tonumber(params.x)
+  local y = tonumber(params.y)
+  if x == nil or y == nil then
+    return record_instant_result("clear_obstacles", false, "failed", "missing_coordinates", {})
+  end
+  local radius = tonumber(params.radius) or 4.0
+  if radius < 0.5 then radius = 0.5 end
+  if radius > 12.0 then radius = 12.0 end
+  local max_count = math.floor(tonumber(params.max_count or params.count) or 8)
+  if max_count < 1 then
+    return record_instant_result("clear_obstacles", false, "failed", "invalid_count", {max_count = max_count})
+  end
+  if max_count > 32 then max_count = 32 end
+  local default_ticks = math.max(1800, max_count * 240 + 600)
+  local max_ticks = math.floor(tonumber(params.max_ticks) or default_ticks)
+
+  local center = {x = x, y = y}
+  local target = find_nearest_obstacle_in_area(char.surface, center, radius, char.position, nil)
+  if not target then
+    return record_instant_result("clear_obstacles", false, "failed", "no_obstacles_found", {
+      position = {x = obs.round2(x), y = obs.round2(y)},
+      radius = obs.round2(radius)
+    })
+  end
+
+  local inv = char.get_main_inventory()
+  local start_inv = obs.inventory_to_map(inv)
+  return begin_async_action({
+    type = "clear_obstacles",
+    center = center,
+    radius = radius,
+    max_count = max_count,
+    cleared = 0,
+    cleared_names = {},
+    start_inv = start_inv,
+    target_entity = target,
+    target_name = target.name,
+    target_pos = {x = target.position.x, y = target.position.y},
+    skipped_keys = {},
+    max_ticks = max_ticks,
+    walk_state = {
+      last_check_tick = game.tick,
+      last_check_pos = {x = char.position.x, y = char.position.y},
+      stuck_count = 0,
+      avoid_step = 1,
+      avoid_until_tick = 0
+    }
+  })
+end
+
 function actions.start_wait_ticks(params)
   local ticks = math.floor(tonumber(params.ticks) or 60)
   if ticks <= 0 then
@@ -1399,15 +1506,20 @@ function actions.on_tick()
     end
     local dist_step = dist_xy(char.position, act.step_pos)
     if dist_step <= 0.3 or elapsed >= act.max_ticks or (act.walk_state.stuck_count or 0) >= 6 then
-      local blockers, tile_name = collect_place_blockers(surface, act.req_pos)
-      finish_action(false, "failed", "cannot_place_entity", {
+      local place_proto = prototypes.entity[act.entity_name]
+      local blockers, tile_name, obstacles = collect_place_blockers(surface, act.req_pos, place_proto, act.dir)
+      local fail_details = {
         entity = act.entity_name,
         position = {x = obs.round2(act.req_pos.x), y = obs.round2(act.req_pos.y)},
         direction = obs.DIR_NAMES[act.dir] or tostring(act.dir),
         blocking_entities = blockers,
         tile = tile_name,
         step_aside_attempted = true
-      })
+      }
+      if #obstacles > 0 then
+        fail_details.blocking_obstacles = obstacles
+      end
+      finish_action(false, "failed", "cannot_place_entity", fail_details)
       return
     end
     step_walk_towards(char, act.step_pos, act.walk_state)
@@ -1537,6 +1649,196 @@ function actions.on_tick()
           item = act.product_name,
           gained = gained,
           position = {x = obs.round2(char.position.x), y = obs.round2(char.position.y)}
+        })
+        return
+      end
+      step_walk_towards(char, target.position, act.walk_state)
+    end
+    return
+  end
+
+  if act.type == "clear_obstacles" then
+    local function compute_gained()
+      local cur_inv = obs.inventory_to_map(char.get_main_inventory())
+      local gained = {}
+      for name, cnt in pairs(cur_inv) do
+        local prev = (act.start_inv and act.start_inv[name]) or 0
+        if cnt > prev then
+          gained[name] = cnt - prev
+        end
+      end
+      return gained
+    end
+
+    local function count_remaining()
+      local found = char.surface.find_entities_filtered{
+        position = act.center,
+        radius = act.radius,
+        type = {"tree", "simple-entity"}
+      }
+      local rem = 0
+      for _, e in ipairs(found) do
+        if is_natural_minable_obstacle(e) then
+          rem = rem + 1
+        end
+      end
+      return rem
+    end
+
+    local target = act.target_entity
+    if not target or not target.valid then
+      -- Current obstacle was genuinely mined away via normal mining_state ticks
+      act.cleared = (act.cleared or 0) + 1
+      if act.target_name then
+        act.cleared_names[act.target_name] = (act.cleared_names[act.target_name] or 0) + 1
+      end
+      if act.cleared >= act.max_count then
+        finish_action(true, "completed", nil, {
+          position = {x = obs.round2(act.center.x), y = obs.round2(act.center.y)},
+          radius = obs.round2(act.radius),
+          cleared = act.cleared,
+          cleared_names = act.cleared_names,
+          gained = compute_gained(),
+          remaining = count_remaining()
+        })
+        return
+      end
+      local next_target = find_nearest_obstacle_in_area(
+        char.surface, act.center, act.radius, char.position, act.skipped_keys
+      )
+      if not next_target then
+        finish_action(true, "completed", nil, {
+          position = {x = obs.round2(act.center.x), y = obs.round2(act.center.y)},
+          radius = obs.round2(act.radius),
+          cleared = act.cleared,
+          cleared_names = act.cleared_names,
+          gained = compute_gained(),
+          remaining = count_remaining()
+        })
+        return
+      end
+      act.target_entity = next_target
+      act.target_name = next_target.name
+      act.target_pos = {x = next_target.position.x, y = next_target.position.y}
+      act.walk_state = {
+        last_check_tick = game.tick,
+        last_check_pos = {x = char.position.x, y = char.position.y},
+        stuck_count = 0,
+        avoid_step = 1,
+        avoid_until_tick = 0
+      }
+      target = next_target
+    end
+
+    if elapsed >= act.max_ticks then
+      local gained = compute_gained()
+      local rem = count_remaining()
+      if (act.cleared or 0) > 0 then
+        finish_action(true, "completed", nil, {
+          position = {x = obs.round2(act.center.x), y = obs.round2(act.center.y)},
+          radius = obs.round2(act.radius),
+          cleared = act.cleared,
+          cleared_names = act.cleared_names,
+          gained = gained,
+          remaining = rem,
+          partial = true
+        })
+      else
+        finish_action(false, "timeout", "clear_timeout", {
+          position = {x = obs.round2(act.center.x), y = obs.round2(act.center.y)},
+          radius = obs.round2(act.radius),
+          cleared = 0,
+          gained = gained,
+          remaining = rem
+        })
+      end
+      return
+    end
+
+    if target.surface ~= char.surface or not is_natural_minable_obstacle(target) then
+      act.skipped_keys[tile_pos_key(target.position)] = true
+      local alt = find_nearest_obstacle_in_area(
+        char.surface, act.center, act.radius, char.position, act.skipped_keys
+      )
+      if alt then
+        act.target_entity = alt
+        act.target_name = alt.name
+        act.target_pos = {x = alt.position.x, y = alt.position.y}
+        return
+      end
+      local ok_any = (act.cleared or 0) > 0
+      finish_action(ok_any, ok_any and "completed" or "failed", ok_any and nil or "obstacle_unavailable", {
+        position = {x = obs.round2(act.center.x), y = obs.round2(act.center.y)},
+        radius = obs.round2(act.radius),
+        cleared = act.cleared or 0,
+        cleared_names = act.cleared_names,
+        gained = compute_gained(),
+        remaining = count_remaining()
+      })
+      return
+    end
+
+    if char.can_reach_entity(target) then
+      char.walking_state = {walking = false}
+      char.update_selected_entity(target.position)
+      if char.selected ~= target then
+        act.skipped_keys[tile_pos_key(target.position)] = true
+        local alt = find_nearest_obstacle_in_area(
+          char.surface, act.center, act.radius, char.position, act.skipped_keys
+        )
+        if alt then
+          act.target_entity = alt
+          act.target_name = alt.name
+          act.target_pos = {x = alt.position.x, y = alt.position.y}
+          act.walk_state = {
+            last_check_tick = game.tick,
+            last_check_pos = {x = char.position.x, y = char.position.y},
+            stuck_count = 0,
+            avoid_step = 1,
+            avoid_until_tick = 0
+          }
+          return
+        end
+        local ok_any = (act.cleared or 0) > 0
+        finish_action(ok_any, ok_any and "completed" or "failed", ok_any and nil or "mining_target_obstructed", {
+          position = {x = obs.round2(act.center.x), y = obs.round2(act.center.y)},
+          radius = obs.round2(act.radius),
+          cleared = act.cleared or 0,
+          cleared_names = act.cleared_names,
+          gained = compute_gained(),
+          remaining = count_remaining()
+        })
+        return
+      end
+      char.mining_state = {mining = true, position = target.position}
+    else
+      char.mining_state = {mining = false}
+      if (act.walk_state.stuck_count or 0) >= 12 then
+        act.skipped_keys[tile_pos_key(target.position)] = true
+        local alt = find_nearest_obstacle_in_area(
+          char.surface, act.center, act.radius, char.position, act.skipped_keys
+        )
+        if alt then
+          act.target_entity = alt
+          act.target_name = alt.name
+          act.target_pos = {x = alt.position.x, y = alt.position.y}
+          act.walk_state = {
+            last_check_tick = game.tick,
+            last_check_pos = {x = char.position.x, y = char.position.y},
+            stuck_count = 0,
+            avoid_step = 1,
+            avoid_until_tick = 0
+          }
+          return
+        end
+        local ok_any = (act.cleared or 0) > 0
+        finish_action(ok_any, ok_any and "completed" or "failed", ok_any and nil or "stuck_walking_to_obstacle", {
+          position = {x = obs.round2(act.center.x), y = obs.round2(act.center.y)},
+          radius = obs.round2(act.radius),
+          cleared = act.cleared or 0,
+          cleared_names = act.cleared_names,
+          gained = compute_gained(),
+          remaining = count_remaining()
         })
         return
       end

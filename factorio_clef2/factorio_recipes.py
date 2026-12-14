@@ -165,8 +165,68 @@ SCIENCE_TECHNOLOGIES: dict[str, dict[str, Any]] = {
     },
     "electric-mining-drill": {
         "prerequisites": ["automation-science-pack"],
-        "unit": {"count": 15, "time_s": 15.0, "ingredients": {"automation-science-pack": 1}},
+        "unit": {"count": 25, "time_s": 10.0, "ingredients": {"automation-science-pack": 1}},
         "unlocks_recipes": ["electric-mining-drill"],
+    },
+    "steel-processing": {
+        "prerequisites": ["automation-science-pack"],
+        "unit": {"count": 50, "time_s": 5.0, "ingredients": {"automation-science-pack": 1}},
+        "unlocks_recipes": ["steel-plate", "steel-chest"],
+    },
+    "fast-inserter": {
+        "prerequisites": ["automation-science-pack"],
+        "unit": {"count": 30, "time_s": 15.0, "ingredients": {"automation-science-pack": 1}},
+        "unlocks_recipes": ["fast-inserter"],
+    },
+    "logistic-science-pack": {
+        "prerequisites": ["automation-science-pack"],
+        "unit": {"count": 75, "time_s": 5.0, "ingredients": {"automation-science-pack": 1}},
+        "unlocks_recipes": ["logistic-science-pack"],
+    },
+    "landfill": {
+        "prerequisites": ["logistic-science-pack"],
+        "unit": {
+            "count": 50,
+            "time_s": 30.0,
+            "ingredients": {"automation-science-pack": 1, "logistic-science-pack": 1},
+        },
+        "unlocks_recipes": ["landfill"],
+    },
+    "circuit-network": {
+        "prerequisites": ["logistic-science-pack"],
+        "unit": {
+            "count": 100,
+            "time_s": 15.0,
+            "ingredients": {"automation-science-pack": 1, "logistic-science-pack": 1},
+        },
+        "unlocks_recipes": [],
+    },
+    "toolbelt": {
+        "prerequisites": ["logistic-science-pack"],
+        "unit": {
+            "count": 100,
+            "time_s": 30.0,
+            "ingredients": {"automation-science-pack": 1, "logistic-science-pack": 1},
+        },
+        "unlocks_recipes": [],
+    },
+    "automation-2": {
+        "prerequisites": ["automation", "logistic-science-pack", "steel-processing"],
+        "unit": {
+            "count": 40,
+            "time_s": 15.0,
+            "ingredients": {"automation-science-pack": 1, "logistic-science-pack": 1},
+        },
+        "unlocks_recipes": ["assembling-machine-2"],
+    },
+    "logistics-2": {
+        "prerequisites": ["logistic-science-pack", "logistics"],
+        "unit": {
+            "count": 200,
+            "time_s": 30.0,
+            "ingredients": {"automation-science-pack": 1, "logistic-science-pack": 1},
+        },
+        "unlocks_recipes": ["fast-transport-belt", "fast-underground-belt", "fast-splitter"],
     },
 }
 
@@ -723,4 +783,142 @@ def red_science_auto_layout(
         "input_inserter": {"x": in_ins_x, "y": in_ins_y, "direction": ins_dir, "item": "inserter"},
         "input_chest": {"x": chest_x, "y": chest_y, "direction": "north", "item": "wooden-chest"},
         "small-electric-pole": {"x": pole_x, "y": pole_y, "direction": "north"},
+    }
+
+
+def green_science_auto_layout(
+    lab_x: float,
+    lab_y: float,
+    *,
+    side: str = "south",
+) -> dict[str, dict[str, Any]]:
+    """Compute a compact, zero-overlap powered green-science automation cell adjacent to a 3x3 lab.
+
+    In vanilla Factorio 2.1.25, `logistic-science-pack` requires `1 transport-belt + 1 inserter`.
+    This layout places:
+    - `green_assembler` (`logistic-science-pack`) -> `green_to_lab_inserter` -> `lab`
+    - `belt_assembler` (`transport-belt`) -> `belt_to_green_inserter` -> `green_assembler`,
+      fed by `belt_input_chest` -> `belt_input_inserter`
+    - `inserter_assembler` (`inserter`) -> `inserter_to_green_inserter` -> `green_assembler`
+    - 2 `small-electric-pole`s (`pole_1`, `pole_2`, wire distance 5.0 <= 7.5) covering every
+      machine and inserter with >= 1.0 tile supply margin.
+    """
+    d = _normalize_cardinal_direction(side)
+    ux, uy = DIRECTION_VECTORS[d]
+    px_off, py_off = (0, 1) if d in ("east", "west") else (1, 0)
+
+    lx, ly = float(lab_x), float(lab_y)
+
+    def _pt(du: float, dp: float) -> tuple[float, float]:
+        return (round(lx + ux * du + px_off * dp, 2), round(ly + uy * du + py_off * dp, 2))
+
+    green_ins = _pt(2.0, 0.0)
+    green_asm = _pt(4.0, 0.0)
+    belt_ins = _pt(6.0, 0.0)
+    belt_asm = _pt(8.0, 0.0)
+    belt_in_ins = _pt(8.0, 2.0)
+    belt_in_chest = _pt(8.0, 3.0)
+    ins_to_green = _pt(4.0, 2.0)
+    ins_asm = _pt(4.0, 4.0)
+    pole_1 = _pt(3.0, -2.0)
+    pole_2 = _pt(6.0, 2.0)
+
+    return {
+        "lab": {"x": round(lx, 2), "y": round(ly, 2), "direction": "north"},
+        "green_to_lab_inserter": {
+            "x": green_ins[0],
+            "y": green_ins[1],
+            "direction": inserter_direction_for_transfer(green_asm, (lx, ly)),
+            "item": "inserter",
+        },
+        "green_assembler": {
+            "x": green_asm[0],
+            "y": green_asm[1],
+            "direction": "north",
+            "item": "assembling-machine-1",
+            "recipe": "logistic-science-pack",
+        },
+        "belt_to_green_inserter": {
+            "x": belt_ins[0],
+            "y": belt_ins[1],
+            "direction": inserter_direction_for_transfer(belt_asm, green_asm),
+            "item": "inserter",
+        },
+        "belt_assembler": {
+            "x": belt_asm[0],
+            "y": belt_asm[1],
+            "direction": "north",
+            "item": "assembling-machine-1",
+            "recipe": "transport-belt",
+        },
+        "belt_input_inserter": {
+            "x": belt_in_ins[0],
+            "y": belt_in_ins[1],
+            "direction": inserter_direction_for_transfer(belt_in_chest, belt_asm),
+            "item": "inserter",
+        },
+        "belt_input_chest": {
+            "x": belt_in_chest[0],
+            "y": belt_in_chest[1],
+            "direction": "north",
+            "item": "wooden-chest",
+        },
+        "inserter_to_green_inserter": {
+            "x": ins_to_green[0],
+            "y": ins_to_green[1],
+            "direction": inserter_direction_for_transfer(ins_asm, green_asm),
+            "item": "inserter",
+        },
+        "inserter_assembler": {
+            "x": ins_asm[0],
+            "y": ins_asm[1],
+            "direction": "north",
+            "item": "assembling-machine-1",
+            "recipe": "inserter",
+        },
+        "pole_1": {"x": pole_1[0], "y": pole_1[1], "direction": "north", "item": "small-electric-pole"},
+        "pole_2": {"x": pole_2[0], "y": pole_2[1], "direction": "north", "item": "small-electric-pole"},
+    }
+
+
+def green_science_material_budget(
+    green_packs: int = 10,
+    *,
+    red_packs_for_unlock: int = 85,
+    inventory: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """Compute exact Factorio 2.1.25 material needs for unlocking & producing green science packs.
+
+    Defaults to `red_packs_for_unlock=85` (10 for `automation` + 75 for `logistic-science-pack`)
+    plus `green_packs` of `logistic-science-pack` (`1 transport-belt + 1 inserter` each) and
+    matching `automation-science-pack` for green research.
+    """
+    gp = max(0, int(green_packs))
+    rp = max(0, int(red_packs_for_unlock)) + gp
+    inv = {str(k): int(v) for k, v in (inventory or {}).items() if int(v) > 0}
+    belt_crafts = math.ceil(gp / 2) if gp > 0 else 0
+    intermediates = {
+        "transport-belt": gp,
+        "transport-belt_crafts": belt_crafts,
+        "inserter": gp,
+        "iron-gear-wheel": rp + belt_crafts + gp,
+        "electronic-circuit": gp,
+    }
+    # Combined raw ores/plates calculation
+    raw_red = total_raw_materials("automation-science-pack", rp, expand_smelting=False, inventory=inv)
+    raw_green = total_raw_materials("logistic-science-pack", gp, expand_smelting=False)
+    combined_plates: dict[str, int] = {}
+    for src in (raw_red, raw_green):
+        for k, v in src.items():
+            combined_plates[k] = combined_plates.get(k, 0) + int(v)
+    return {
+        "red_science_packs_total": rp,
+        "green_science_packs": gp,
+        "intermediates": intermediates,
+        "plates_needed": dict(sorted(combined_plates.items())),
+        "unlock_techs": {
+            "automation": {"red_packs": 10, "time_s_per_pack": 10.0},
+            "logistic-science-pack": {"red_packs": 75, "time_s_per_pack": 5.0},
+        },
+        "immediate_green_techs": ["landfill", "circuit-network", "toolbelt"],
     }

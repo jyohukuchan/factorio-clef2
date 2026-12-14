@@ -45,6 +45,7 @@ ALLOWED_ACTION_CMDS = frozenset(
         "walk_to",
         "mine_nearest",
         "mine_entity",
+        "clear_obstacles",
         "craft",
         "place_entity",
         "insert_item",
@@ -62,6 +63,7 @@ Available commands:
 - {"cmd":"walk_to","x":<float>,"y":<float>,"radius":1.5,"max_ticks":1800}
 - {"cmd":"mine_nearest","resource_name":"iron-ore|copper-ore|coal|stone|wood","count":<int>,"max_ticks":1200}
 - {"cmd":"mine_entity","unit_number":<int>,"count":<int>,"max_ticks":1200}
+- {"cmd":"clear_obstacles","x":<float>,"y":<float>,"radius":4.5,"max_count":8,"max_ticks":2400}
 - {"cmd":"craft","recipe":"<recipe_name>","count":<int>,"max_ticks":3600}
 - {"cmd":"place_entity","item":"<item_name>","x":<float>,"y":<float>,"direction":"north|east|south|west","find_non_colliding":true}
 - {"cmd":"insert_item","unit_number":<int>,"item":"<item_name>","count":<int>,"inventory_type":"auto|fuel|input|chest"}
@@ -824,6 +826,40 @@ def parse_candidate_selection_response(
             custom_action["search_radius"] = max(1, min(8, int(obj["search_radius"])))
         return matching_idx, custom_action, plan_note
 
+    # Also allow explicit non-cheating `clear_obstacles` at computed coordinates (x, y)
+    if "candidate_index" not in obj and obj.get("cmd") == "clear_obstacles":
+        x = obj.get("x")
+        y = obj.get("y")
+        if (
+            isinstance(x, bool)
+            or isinstance(y, bool)
+            or not isinstance(x, (int, float))
+            or not isinstance(y, (int, float))
+            or not (math.isfinite(float(x)) and math.isfinite(float(y)))
+        ):
+            raise ValueError("clear_obstacles requires finite numeric x and y")
+        rad = obj.get("radius", 4.5)
+        if isinstance(rad, bool) or not isinstance(rad, (int, float)) or not math.isfinite(float(rad)):
+            rad = 4.5
+        rad_f = max(0.5, min(12.0, float(rad)))
+        mc = obj.get("max_count", obj.get("count", 8))
+        if isinstance(mc, bool) or not isinstance(mc, int):
+            mc = 8
+        mc_i = max(1, min(32, int(mc)))
+        custom_clear: dict[str, Any] = {
+            "cmd": "clear_obstacles",
+            "x": round(float(x), 2),
+            "y": round(float(y), 2),
+            "radius": round(rad_f, 2),
+            "max_count": mc_i,
+            "max_ticks": max(1800, mc_i * 240 + 600),
+        }
+        matching_clear_idx = next(
+            (i for i, c in enumerate(candidate_set.candidates) if c.action.get("cmd") == "clear_obstacles"),
+            0,
+        )
+        return matching_clear_idx, custom_clear, plan_note
+
     if "candidate_index" not in obj:
         raise ValueError("Missing required field 'candidate_index'")
     idx = obj["candidate_index"]
@@ -954,6 +990,7 @@ class DefaultActionInterface:
         required = {
             "walk_to": ("x", "y"), "place_entity": ("item", "x", "y"),
             "mine_nearest": ("resource_name",), "mine_entity": ("unit_number",),
+            "clear_obstacles": ("x", "y"),
             "insert_item": ("unit_number", "item", "count"),
             "take_item": ("unit_number", "item", "count"),
             "craft": ("recipe",), "set_recipe": ("unit_number", "recipe"),
@@ -968,6 +1005,7 @@ class DefaultActionInterface:
             if key in obj and (type(obj[key]) not in (float, int) or not low <= obj[key] <= high):
                 raise ValueError(f"Invalid number for {key}")
         for key, high in (("unit_number", 2**32 - 1), ("count", 1000000),
+                          ("max_count", 64),
                           ("max_ticks", 2**31 - 1), ("ticks", 2**31 - 1)):
             low = 0 if key == "ticks" else 1
             if key in obj and (type(obj[key]) is not int or not low <= obj[key] <= high):
@@ -1130,6 +1168,7 @@ SYSTEMONE_ACTION_SPEC: dict[str, str] = {
     "walk_to": "Move character toward (x, y) within radius.",
     "mine_nearest": "Walk to and hand-mine nearest resource patch.",
     "mine_entity": "Hand-mine an existing entity by unit_number.",
+    "clear_obstacles": "Walk to and hand-mine natural trees/rocks around (x, y) within radius.",
     "craft": "Hand-craft enabled recipe from inventory ingredients.",
     "place_entity": "Place inventory item near (x, y) within build_distance.",
     "insert_item": "Insert inventory item into reachable entity (fuel/input/chest).",
@@ -1622,9 +1661,15 @@ class OpenAIChatPolicy:
                 blocked_coords.append(key)
 
         if history:
-            for rec in list(history)[-3:]:
+            for rec in list(history)[-4:]:
                 act = rec.get("action") or {}
                 res = rec.get("action_result") or {}
+                if act.get("cmd") == "clear_obstacles" and res.get("ok") is True:
+                    # Obstacles were genuinely cleared -> allow retrying previously blocked placements
+                    excluded_actions.clear()
+                    blocked_coords.clear()
+                    seen_coords.clear()
+                    continue
                 if (
                     act.get("cmd") == "place_entity"
                     and res.get("ok") is False
@@ -1650,6 +1695,7 @@ class OpenAIChatPolicy:
             py = pos.get("y", "?")
             pdir = details.get("direction") or "?"
             blockers = details.get("blocking_entities")
+            obstacles = details.get("blocking_obstacles")
             tile = details.get("tile")
             extra_parts: list[str] = []
             if isinstance(blockers, list) and blockers:
@@ -1657,12 +1703,27 @@ class OpenAIChatPolicy:
             if tile:
                 extra_parts.append(f"tile={tile}")
             extra = f" ({'; '.join(extra_parts)})" if extra_parts else ""
-            feedback = (
-                f"PLACEMENT_COLLISION_FEEDBACK: Previous place_entity {ent} at ({px}, {py}) "
-                f"dir={pdir} failed with cannot_place_entity{extra}. "
-                f"Do NOT retry the exact same blocked coordinate; choose a different candidate, "
-                f"step aside, or compute a non-colliding coordinate with run_python."
+            has_obs = bool(isinstance(obstacles, list) and obstacles) or bool(
+                isinstance(blockers, list)
+                and any(
+                    str(b).lower().startswith(("tree-", "dead-", "dry-", "big-rock", "huge-rock", "big-sand-rock"))
+                    for b in blockers
+                )
             )
+            if has_obs:
+                feedback = (
+                    f"PLACEMENT_COLLISION_FEEDBACK: Previous place_entity {ent} at ({px}, {py}) "
+                    f"dir={pdir} failed with cannot_place_entity{extra}. "
+                    f"Natural obstacles (trees/rocks) block this site! Select a clear_obstacles candidate "
+                    f"around ({px}, {py}) to chop/mine them first, then place {ent} cleanly."
+                )
+            else:
+                feedback = (
+                    f"PLACEMENT_COLLISION_FEEDBACK: Previous place_entity {ent} at ({px}, {py}) "
+                    f"dir={pdir} failed with cannot_place_entity{extra}. "
+                    f"Do NOT retry the exact same blocked coordinate; choose a different candidate, "
+                    f"step aside, or compute a non-colliding coordinate with run_python."
+                )
 
         return excluded_actions, blocked_coords, feedback
 

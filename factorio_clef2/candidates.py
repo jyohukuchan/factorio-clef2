@@ -17,6 +17,7 @@ from typing import Any, Mapping, Sequence
 from .factorio_recipes import (
     adjacent_furnace_center,
     boiler_steam_engine_center,
+    green_science_auto_layout,
     inserter_direction_for_transfer,
     is_drill_feeding_furnace,
     offshore_pump_output_tile,
@@ -117,7 +118,10 @@ HAND_CRAFT_RECIPES: dict[str, tuple[dict[str, int], int]] = {
     "steam-engine": ({"iron-gear-wheel": 8, "pipe": 5, "iron-plate": 10}, 1),
     "electric-mining-drill": ({"electronic-circuit": 3, "iron-gear-wheel": 5, "iron-plate": 10}, 1),
     "assembling-machine-1": ({"electronic-circuit": 3, "iron-gear-wheel": 5, "iron-plate": 9}, 1),
+    "long-handed-inserter": ({"iron-gear-wheel": 1, "iron-plate": 1, "inserter": 1}, 1),
+    "fast-inserter": ({"iron-plate": 2, "electronic-circuit": 2, "inserter": 1}, 1),
     "automation-science-pack": ({"copper-plate": 1, "iron-gear-wheel": 1}, 1),
+    "logistic-science-pack": ({"inserter": 1, "transport-belt": 1}, 1),
     "lab": ({"electronic-circuit": 10, "iron-gear-wheel": 10, "transport-belt": 4}, 1),
     "stone-wall": ({"stone-brick": 5}, 1),
 }
@@ -148,18 +152,20 @@ DEFAULT_STARTER_RECIPES: frozenset[str] = frozenset(
 )
 
 ASSEMBLER_DEFAULT_RECIPES: tuple[str, ...] = (
+    "logistic-science-pack",
     "automation-science-pack",
+    "transport-belt",
+    "inserter",
     "iron-gear-wheel",
     "electronic-circuit",
     "copper-cable",
-    "transport-belt",
-    "inserter",
 )
 
 # Intermediate / pack / infrastructure recipes that benefit from 5x / 10x player-equivalent bulk crafting.
 BULK_CRAFT_RECIPES: frozenset[str] = frozenset(
     {
         "automation-science-pack",
+        "logistic-science-pack",
         "electronic-circuit",
         "iron-gear-wheel",
         "copper-cable",
@@ -175,6 +181,7 @@ BULK_CRAFT_RECIPES: frozenset[str] = frozenset(
 PRIMARY_BULK_CRAFT_RECIPES: frozenset[str] = frozenset(
     {
         "automation-science-pack",
+        "logistic-science-pack",
         "electronic-circuit",
         "iron-gear-wheel",
         "copper-cable",
@@ -190,10 +197,27 @@ CHEST_AUTOMATION_ITEMS: tuple[str, ...] = (
     "iron-gear-wheel",
     "iron-plate",
     "electronic-circuit",
+    "transport-belt",
+    "inserter",
     "automation-science-pack",
+    "logistic-science-pack",
     "copper-cable",
     "coal",
 )
+
+_NATURAL_OBSTACLE_PREFIXES: tuple[str, ...] = (
+    "tree-",
+    "dead-",
+    "dry-",
+    "big-rock",
+    "huge-rock",
+    "big-sand-rock",
+)
+
+
+def _is_natural_obstacle_tag(tag: Any) -> bool:
+    s = str(tag or "").lower()
+    return any(s.startswith(pref) for pref in _NATURAL_OBSTACLE_PREFIXES)
 
 
 @dataclass(frozen=True)
@@ -544,9 +568,10 @@ class CandidateActionGenerator:
             nearby_resources,
             live_entities=live_entities,
             nearby_water=nearby_water,
+            enabled_recipes=enabled_recipes,
         )
 
-        # 4. mine_nearest (unique visible hand-mineable resources, ordered by distance)
+        # 4. mine_nearest + clear_obstacles (unique visible hand-mineable resources & blocking trees/rocks)
         self._collect_mine_candidates(
             buckets["mine"],
             nearby_resources,
@@ -555,6 +580,10 @@ class CandidateActionGenerator:
             surface=str(state.get("surface") or ""),
             nearby_wood=nearby_wood,
             enabled_recipes=enabled_recipes,
+            state=state,
+            live_entities=live_entities,
+            nearby_water=nearby_water,
+            agent_pos=pos,
         )
 
         # 5. craft (hand-craftable recipes given current inventory & enabled recipes)
@@ -895,6 +924,7 @@ class CandidateActionGenerator:
         *,
         live_entities: Sequence[Mapping[str, Any]] = (),
         nearby_water: Mapping[str, Any] | None = None,
+        enabled_recipes: frozenset[str] = DEFAULT_STARTER_RECIPES,
     ) -> None:
         search_r = max(1, min(6, int(build_dist - 2.0)))
         secondary_drill_dirs: list[tuple[str, dict[str, Any]]] = []
@@ -943,8 +973,14 @@ class CandidateActionGenerator:
                             "direction": sdir,
                             "find_non_colliding": False,
                         }
+                        obs_cnt = spot.get("inland_obstacles")
+                        open_tag = ""
+                        if spot.get("inland_open") is True:
+                            open_tag = " [OPEN]"
+                        elif isinstance(obs_cnt, (int, float)) and int(obs_cnt) > 0:
+                            open_tag = f" [inland_trees={int(obs_cnt)}]"
                         desc_p = (
-                            f"place_entity offshore-pump on shoreline facing {sdir} "
+                            f"place_entity offshore-pump on shoreline facing {sdir}{open_tag} "
                             f"(x={_round2(sx)}, y={_round2(sy)}, dist={_round2(sd)})"
                         )
                         out.append((desc_p, act_p))
@@ -1153,32 +1189,52 @@ class CandidateActionGenerator:
                         if str(e.get("status") or "") == "no_power"
                     ]
                     if unpowered_auto and labs:
+                        # Power either the red-science cell or directly beside the nearest unpowered automation entity
+                        first_unp = unpowered_auto[0]
+                        fupos = first_unp.get("position") or {}
                         lpos = labs[0].get("position") or {}
+                        pole_candidates: list[tuple[float, float]] = []
                         if "x" in lpos and "y" in lpos:
                             try:
                                 pspec = red_science_auto_layout(
                                     float(lpos["x"]), float(lpos["y"]), side=inland_side
                                 )["small-electric-pole"]
-                                pdist = math.hypot(pspec["x"] - ax, pspec["y"] - ay)
-                                if pdist <= build_dist:
-                                    out.append(
-                                        (
-                                            f"place_entity small-electric-pole powering assembler/inserters "
-                                            f"(x={pspec['x']}, y={pspec['y']}, dist={_round2(pdist)})",
-                                            {
-                                                "cmd": "place_entity",
-                                                "item": "small-electric-pole",
-                                                "x": pspec["x"],
-                                                "y": pspec["y"],
-                                                "direction": "north",
-                                                "find_non_colliding": True,
-                                                "search_radius": 3,
-                                            },
-                                        )
-                                    )
-                                    placed_pole_hint = True
+                                pole_candidates.append((float(pspec["x"]), float(pspec["y"])))
                             except ValueError:
                                 pass
+                        if "x" in fupos and "y" in fupos:
+                            pole_candidates.append((_round2(float(fupos["x"])), _round2(float(fupos["y"]) + 2.0)))
+                        for px_c, py_c in pole_candidates:
+                            already_pole = any(
+                                isinstance(p.get("position"), Mapping)
+                                and math.hypot(
+                                    float(p["position"].get("x", 1e9)) - px_c,
+                                    float(p["position"].get("y", 1e9)) - py_c,
+                                )
+                                <= 1.2
+                                for p in poles
+                            )
+                            if already_pole:
+                                continue
+                            pdist = math.hypot(px_c - ax, py_c - ay)
+                            if pdist <= build_dist:
+                                out.append(
+                                    (
+                                        f"place_entity small-electric-pole powering assembler/inserters "
+                                        f"(x={px_c}, y={py_c}, dist={_round2(pdist)})",
+                                        {
+                                            "cmd": "place_entity",
+                                            "item": "small-electric-pole",
+                                            "x": px_c,
+                                            "y": py_c,
+                                            "direction": "north",
+                                            "find_non_colliding": True,
+                                            "search_radius": 3,
+                                        },
+                                    )
+                                )
+                                placed_pole_hint = True
+                                break
                     if not placed_pole_hint and engines and labs:
                         eng_nets = {
                             en.get("electric_network_id")
@@ -1244,12 +1300,23 @@ class CandidateActionGenerator:
                 elif item_name == "assembling-machine-1" and labs:
                     lpos = labs[0].get("position") or {}
                     if "x" in lpos and "y" in lpos:
+                        lx_f, ly_f = float(lpos["x"]), float(lpos["y"])
+
+                        def _asm_occupied(tx: float, ty: float) -> bool:
+                            return any(
+                                isinstance(a.get("position"), Mapping)
+                                and math.hypot(
+                                    float(a["position"].get("x", 1e9)) - tx,
+                                    float(a["position"].get("y", 1e9)) - ty,
+                                )
+                                <= 2.2
+                                for a in assemblers
+                            )
+
                         try:
-                            aspec = red_science_auto_layout(
-                                float(lpos["x"]), float(lpos["y"]), side=inland_side
-                            )["assembling-machine-1"]
+                            aspec = red_science_auto_layout(lx_f, ly_f, side=inland_side)["assembling-machine-1"]
                             adist = math.hypot(aspec["x"] - ax, aspec["y"] - ay)
-                            if adist <= build_dist:
+                            if adist <= build_dist and not _asm_occupied(aspec["x"], aspec["y"]):
                                 out.append(
                                     (
                                         f"place_entity assembling-machine-1 in red-science cell near lab "
@@ -1266,28 +1333,74 @@ class CandidateActionGenerator:
                                 )
                         except ValueError:
                             pass
+
+                        # For multi-assembler green-science cells (or when red-science slot is taken),
+                        # offer unoccupied slots from green_science_auto_layout on perpendicular side of lab.
+                        if assemblers or "logistic-science-pack" in enabled_recipes:
+                            perp_side = "south" if inland_side in ("east", "west") else "east"
+                            try:
+                                glay = green_science_auto_layout(lx_f, ly_f, side=perp_side)
+                                for gkey, glabel in (
+                                    ("green_assembler", "green-science assembler near lab"),
+                                    ("belt_assembler", "transport-belt intermediate assembler"),
+                                    ("inserter_assembler", "inserter intermediate assembler"),
+                                ):
+                                    gspec = glay[gkey]
+                                    if _asm_occupied(gspec["x"], gspec["y"]):
+                                        continue
+                                    gdist = math.hypot(gspec["x"] - ax, gspec["y"] - ay)
+                                    if gdist <= build_dist:
+                                        out.append(
+                                            (
+                                                f"place_entity assembling-machine-1 ({glabel}, "
+                                                f"x={gspec['x']}, y={gspec['y']}, dist={_round2(gdist)})",
+                                                {
+                                                    "cmd": "place_entity",
+                                                    "item": "assembling-machine-1",
+                                                    "x": gspec["x"],
+                                                    "y": gspec["y"],
+                                                    "direction": "north",
+                                                    "find_non_colliding": False,
+                                                },
+                                            )
+                                        )
+                                        break
+                            except ValueError:
+                                pass
                 elif item_name in {"inserter", "burner-inserter"} and assemblers:
-                    asm = assemblers[0]
-                    apos = asm.get("position") or {}
-                    if "x" in apos and "y" in apos:
+                    def _ins_occupied(tx: float, ty: float) -> bool:
+                        return any(
+                            isinstance(ins.get("position"), Mapping)
+                            and math.hypot(
+                                float(ins["position"].get("x", 1e9)) - tx,
+                                float(ins["position"].get("y", 1e9)) - ty,
+                            )
+                            <= 0.8
+                            for ins in inserters
+                        )
+
+                    # 1. Assembler -> Lab output inserters (for all nearby assemblers adjacent to lab)
+                    for asm in assemblers[:4]:
+                        apos = asm.get("position") or {}
+                        if "x" not in apos or "y" not in apos:
+                            continue
                         asm_x, asm_y = float(apos["x"]), float(apos["y"])
                         asm_un = asm.get("unit_number")
                         has_out_ins = any(
                             ins.get("pickup_target_unit_number") == asm_un
                             for ins in inserters
                         )
-                        has_in_ins = any(
-                            ins.get("drop_target_unit_number") == asm_un
-                            for ins in inserters
-                        )
-                        # Output inserter: assembler -> lab
                         if labs and not has_out_ins:
                             lpos = labs[0].get("position") or {}
                             if "x" in lpos and "y" in lpos:
                                 lx, ly = float(lpos["x"]), float(lpos["y"])
                                 mx = _round2((asm_x + lx) / 2.0)
                                 my = _round2((asm_y + ly) / 2.0)
-                                if math.hypot(mx - ax, my - ay) <= build_dist and math.hypot(asm_x - lx, asm_y - ly) <= 4.5:
+                                if (
+                                    math.hypot(mx - ax, my - ay) <= build_dist
+                                    and math.hypot(asm_x - lx, asm_y - ly) <= 4.5
+                                    and not _ins_occupied(mx, my)
+                                ):
                                     idir = inserter_direction_for_transfer((asm_x, asm_y), (lx, ly))
                                     out.append(
                                         (
@@ -1303,34 +1416,80 @@ class CandidateActionGenerator:
                                             },
                                         )
                                     )
-                        # Input inserter: chest/supply side -> assembler
-                        if not has_in_ins:
-                            if labs:
-                                lpos = labs[0].get("position") or {}
-                                if "x" in lpos and "y" in lpos:
-                                    try:
-                                        cell = red_science_auto_layout(
-                                            float(lpos["x"]), float(lpos["y"]), side=inland_side
-                                        )
-                                        ispec = cell["input_inserter"]
-                                        idist = math.hypot(ispec["x"] - ax, ispec["y"] - ay)
-                                        if idist <= build_dist:
-                                            out.append(
-                                                (
-                                                    f"place_entity {item_name} feeding assembler #{asm_un} from input side "
-                                                    f"(x={ispec['x']}, y={ispec['y']}, dir={ispec['direction']}, dist={_round2(idist)})",
-                                                    {
-                                                        "cmd": "place_entity",
-                                                        "item": item_name,
-                                                        "x": ispec["x"],
-                                                        "y": ispec["y"],
-                                                        "direction": ispec["direction"],
-                                                        "find_non_colliding": False,
-                                                    },
-                                                )
+
+                    # 2. Direct assembler-to-assembler inserter (e.g. transport-belt/inserter -> logistic-science-pack)
+                    if len(assemblers) >= 2:
+                        for i_a, src_asm in enumerate(assemblers[:4]):
+                            spos = src_asm.get("position") or {}
+                            if "x" not in spos or "y" not in spos:
+                                continue
+                            sx_a, sy_a = float(spos["x"]), float(spos["y"])
+                            srec = str(src_asm.get("recipe") or "")
+                            for j_a, dst_asm in enumerate(assemblers[:4]):
+                                if i_a == j_a:
+                                    continue
+                                dpos = dst_asm.get("position") or {}
+                                if "x" not in dpos or "y" not in dpos:
+                                    continue
+                                dx_a, dy_a = float(dpos["x"]), float(dpos["y"])
+                                drec = str(dst_asm.get("recipe") or "")
+                                pair_dist = math.hypot(sx_a - dx_a, sy_a - dy_a)
+                                if not (3.5 <= pair_dist <= 4.5):
+                                    continue
+                                if drec == "logistic-science-pack" and srec in ("transport-belt", "inserter", ""):
+                                    mx = _round2((sx_a + dx_a) / 2.0)
+                                    my = _round2((sy_a + dy_a) / 2.0)
+                                    if math.hypot(mx - ax, my - ay) <= build_dist and not _ins_occupied(mx, my):
+                                        idir = inserter_direction_for_transfer((sx_a, sy_a), (dx_a, dy_a))
+                                        out.append(
+                                            (
+                                                f"place_entity {item_name} feeding assembler #{dst_asm.get('unit_number')} "
+                                                f"from assembler #{src_asm.get('unit_number')} "
+                                                f"(x={mx}, y={my}, dir={idir}, dist={_round2(math.hypot(mx - ax, my - ay))})",
+                                                {
+                                                    "cmd": "place_entity",
+                                                    "item": item_name,
+                                                    "x": mx,
+                                                    "y": my,
+                                                    "direction": idir,
+                                                    "find_non_colliding": False,
+                                                },
                                             )
-                                    except ValueError:
-                                        pass
+                                        )
+
+                    # 3. Red-science cell input inserter (chest -> assembler)
+                    asm0 = assemblers[0]
+                    asm0_un = asm0.get("unit_number")
+                    has_in_ins = any(
+                        ins.get("drop_target_unit_number") == asm0_un
+                        for ins in inserters
+                    )
+                    if not has_in_ins and labs:
+                        lpos = labs[0].get("position") or {}
+                        if "x" in lpos and "y" in lpos:
+                            try:
+                                cell = red_science_auto_layout(
+                                    float(lpos["x"]), float(lpos["y"]), side=inland_side
+                                )
+                                ispec = cell["input_inserter"]
+                                idist = math.hypot(ispec["x"] - ax, ispec["y"] - ay)
+                                if idist <= build_dist and not _ins_occupied(ispec["x"], ispec["y"]):
+                                    out.append(
+                                        (
+                                            f"place_entity {item_name} feeding assembler #{asm0_un} from input side "
+                                            f"(x={ispec['x']}, y={ispec['y']}, dir={ispec['direction']}, dist={_round2(idist)})",
+                                            {
+                                                "cmd": "place_entity",
+                                                "item": item_name,
+                                                "x": ispec["x"],
+                                                "y": ispec["y"],
+                                                "direction": ispec["direction"],
+                                                "find_non_colliding": False,
+                                            },
+                                        )
+                                    )
+                            except ValueError:
+                                pass
                 elif item_name in {"wooden-chest", "iron-chest", "steel-chest"} and assemblers and labs:
                     lpos = labs[0].get("position") or {}
                     if "x" in lpos and "y" in lpos:
@@ -1429,7 +1588,145 @@ class CandidateActionGenerator:
         surface: str = "",
         nearby_wood: Mapping[str, Any] | None = None,
         enabled_recipes: frozenset[str] = DEFAULT_STARTER_RECIPES,
+        state: Mapping[str, Any] | None = None,
+        live_entities: Sequence[Mapping[str, Any]] = (),
+        nearby_water: Mapping[str, Any] | None = None,
+        agent_pos: Mapping[str, Any] | None = None,
     ) -> None:
+        # 0. Non-cheating natural obstacle clearing (trees / rocks) when blocking placement or shoreline power.
+        clear_added = False
+        lar = (state or {}).get("last_action_result")
+        if (
+            isinstance(lar, Mapping)
+            and lar.get("action_type") == "place_entity"
+            and lar.get("ok") is False
+            and lar.get("reason") == "cannot_place_entity"
+        ):
+            details = lar.get("details") if isinstance(lar.get("details"), Mapping) else {}
+            obs_list = details.get("blocking_obstacles")
+            blockers = details.get("blocking_entities")
+            has_nat_obs = bool(isinstance(obs_list, Sequence) and not isinstance(obs_list, (str, bytes)) and len(obs_list) > 0) or bool(
+                isinstance(blockers, Sequence)
+                and not isinstance(blockers, (str, bytes))
+                and any(_is_natural_obstacle_tag(b) for b in blockers)
+            )
+            fpos = details.get("position")
+            if has_nat_obs and isinstance(fpos, Mapping) and "x" in fpos and "y" in fpos:
+                cx, cy = _round2(float(fpos["x"])), _round2(float(fpos["y"]))
+                ent_lbl = str(details.get("entity") or "building")
+                out.append(
+                    (
+                        f"clear_obstacles around blocked {ent_lbl} site (x={cx}, y={cy}, radius=4.5) to chop/mine trees/rocks",
+                        {
+                            "cmd": "clear_obstacles",
+                            "x": cx,
+                            "y": cy,
+                            "radius": 4.5,
+                            "max_count": 8,
+                            "max_ticks": 2400,
+                        },
+                    )
+                )
+                clear_added = True
+
+        # Shoreline / boiler-to-steam-engine tree clearing candidate when trees sit near shoreline power area.
+        if not clear_added and nearby_wood is not None:
+            wnear = nearby_wood.get("nearest")
+            wdist = float(nearby_wood.get("distance", 1e9))
+            boilers = [e for e in live_entities if str(e.get("name") or "") == "boiler"]
+            pumps = [e for e in live_entities if str(e.get("name") or "") == "offshore-pump"]
+            engines = [e for e in live_entities if str(e.get("name") or "") == "steam-engine"]
+            if boilers and (not engines or inv.get("steam-engine", 0) > 0) and wdist <= 16.0:
+                b0 = boilers[0]
+                bpos = b0.get("position") or {}
+                if "x" in bpos and "y" in bpos:
+                    try:
+                        ex, ey, _ = boiler_steam_engine_center(
+                            float(bpos["x"]), float(bpos["y"]), str(b0.get("direction") or "north")
+                        )
+                        out.append(
+                            (
+                                f"clear_obstacles around steam-engine site by boiler #{b0.get('unit_number')} "
+                                f"(x={ex}, y={ey}, radius=4.5)",
+                                {
+                                    "cmd": "clear_obstacles",
+                                    "x": ex,
+                                    "y": ey,
+                                    "radius": 4.5,
+                                    "max_count": 8,
+                                    "max_ticks": 2400,
+                                },
+                            )
+                        )
+                        clear_added = True
+                    except ValueError:
+                        pass
+            elif pumps and (not boilers or inv.get("boiler", 0) > 0) and wdist <= 16.0:
+                p0 = pumps[0]
+                ppos = p0.get("position") or {}
+                if "x" in ppos and "y" in ppos:
+                    try:
+                        bspec = steam_power_layout(
+                            float(ppos["x"]), float(ppos["y"]), str(p0.get("direction") or "west")
+                        )["boiler"]
+                        out.append(
+                            (
+                                f"clear_obstacles around shoreline boiler site by pump #{p0.get('unit_number')} "
+                                f"(x={bspec['x']}, y={bspec['y']}, radius=4.5)",
+                                {
+                                    "cmd": "clear_obstacles",
+                                    "x": bspec["x"],
+                                    "y": bspec["y"],
+                                    "radius": 4.5,
+                                    "max_count": 8,
+                                    "max_ticks": 2400,
+                                },
+                            )
+                        )
+                        clear_added = True
+                    except ValueError:
+                        pass
+            elif nearby_water and (inv.get("offshore-pump", 0) > 0 or inv.get("boiler", 0) > 0 or inv.get("steam-engine", 0) > 0):
+                spots = nearby_water.get("shoreline_spots") or []
+                for spot in spots[:2]:
+                    if isinstance(spot, Mapping) and int(spot.get("inland_obstacles") or 0) > 0 and "x" in spot and "y" in spot:
+                        sx, sy = _round2(float(spot["x"])), _round2(float(spot["y"]))
+                        if isinstance(agent_pos, Mapping) and math.hypot(sx - float(agent_pos.get("x", 0.0)), sy - float(agent_pos.get("y", 0.0))) <= 18.0:
+                            out.append(
+                                (
+                                    f"clear_obstacles around shoreline trees (x={sx}, y={sy}, radius=5.0)",
+                                    {
+                                        "cmd": "clear_obstacles",
+                                        "x": sx,
+                                        "y": sy,
+                                        "radius": 5.0,
+                                        "max_count": 8,
+                                        "max_ticks": 2400,
+                                    },
+                                )
+                            )
+                            clear_added = True
+                            break
+            elif isinstance(wnear, Mapping) and "x" in wnear and "y" in wnear and wdist <= 10.0 and any(
+                inv.get(k, 0) > 0
+                for k in ("boiler", "steam-engine", "assembling-machine-1", "lab", "stone-furnace")
+            ):
+                wx, wy = _round2(float(wnear["x"])), _round2(float(wnear["y"]))
+                out.append(
+                    (
+                        f"clear_obstacles around nearby trees for building space (x={wx}, y={wy}, radius=4.0)",
+                        {
+                            "cmd": "clear_obstacles",
+                            "x": wx,
+                            "y": wy,
+                            "radius": 4.0,
+                            "max_count": 6,
+                            "max_ticks": 1800,
+                        },
+                    )
+                )
+                clear_added = True
+
         required_map = scenario.get("required") or {}
         delivered_map = scenario.get("delivered") or {}
         visible_entries: list[tuple[str, float]] = []
@@ -1535,6 +1832,7 @@ class CandidateActionGenerator:
                     out.append((desc, act))
 
     _CRAFT_PRIORITY: tuple[str, ...] = (
+        "logistic-science-pack",
         "automation-science-pack",
         "assembling-machine-1",
         "lab",
@@ -1543,12 +1841,12 @@ class CandidateActionGenerator:
         "steam-engine",
         "small-electric-pole",
         "inserter",
+        "transport-belt",
         "burner-mining-drill",
         "stone-furnace",
         "electronic-circuit",
         "copper-cable",
         "iron-gear-wheel",
-        "transport-belt",
         "pipe",
         "wooden-chest",
         "iron-chest",
@@ -1973,13 +2271,13 @@ class CandidateActionGenerator:
                         desc = f"set_recipe {rname} on {e.get('name', 'assembler')} #{un}"
                         out.append((desc, act))
                         added_r += 1
-                        if added_r >= 3:
+                        if added_r >= 6:
                             break
 
         research = state.get("research") or {}
         avail_techs = state.get("available_technologies")
         if research.get("current") is None and isinstance(avail_techs, Sequence):
-            for tech in avail_techs[:3]:
+            for tech in avail_techs[:5]:
                 if isinstance(tech, str) and tech:
                     act = {"cmd": "start_research", "tech_name": tech}
                     desc = f"start_research {tech}"
@@ -2008,6 +2306,13 @@ class CandidateActionGenerator:
             for e in entities
         )
 
+        lab_researching_long = any(
+            e.get("status") == "working"
+            and str(e.get("type") or "") == "lab"
+            and sum(int(v) for v in ((e.get("inventories") or {}).get("input") or {}).values()) >= 10
+            for e in entities
+        )
+
         if any_working:
             ticks = self.wait_working_ticks
             out.append(
@@ -2016,7 +2321,14 @@ class CandidateActionGenerator:
                     {"cmd": "wait_ticks", "ticks": ticks},
                 )
             )
-            if lab_researching_bulk and ticks < 1800:
+            if lab_researching_long and ticks < 3600:
+                out.append(
+                    (
+                        "wait_ticks 3600 (long lab research batch: ~60s)",
+                        {"cmd": "wait_ticks", "ticks": 3600},
+                    )
+                )
+            elif lab_researching_bulk and ticks < 1800:
                 out.append(
                     (
                         "wait_ticks 1800 (bulk lab research progress: ~30s)",

@@ -27,7 +27,7 @@ def _trajectory_dir(tmp_path: Path) -> Path:
     return Path(env_dir).expanduser() if env_dir else tmp_path
 
 
-def _assert_no_lingering_factorio() -> None:
+def _current_factorio_pids() -> set[str]:
     res = subprocess.run(
         ["pgrep", "-x", "factorio"],
         stdout=subprocess.PIPE,
@@ -35,7 +35,15 @@ def _assert_no_lingering_factorio() -> None:
         text=True,
         check=False,
     )
-    assert res.stdout.strip() == "", f"Lingering factorio processes found:\n{res.stdout}"
+    return {line.strip() for line in res.stdout.splitlines() if line.strip()}
+
+
+_BASELINE_FACTORIO_PIDS: set[str] = _current_factorio_pids()
+
+
+def _assert_no_lingering_factorio() -> None:
+    leaked = sorted(_current_factorio_pids() - _BASELINE_FACTORIO_PIDS)
+    assert not leaked, f"Lingering factorio processes found:\n{', '.join(leaked)}"
 
 
 def _assert_prefix_cache_invariance(requests: list[dict[str, Any]]) -> None:

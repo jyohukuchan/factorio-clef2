@@ -142,6 +142,7 @@ local bounds = {
   default_resource_radius = {0, 512}, default_entity_radius = {0, 512},
   game_speed = {0.01, 100}, max_entities = {0, 10000, true},
   unit_number = {1, 4294967295, true}, count = {1, 1000000, true},
+  max_count = {1, 64, true},
   max_ticks = {1, 2147483647, true}, ticks = {0, 2147483647, true}
 }
 local function validate(req)
@@ -274,6 +275,8 @@ local function dispatch_command(req)
     return actions.start_mine_nearest(char, req)
   elseif cmd == "mine_entity" then
     return actions.start_mine_entity(char, req)
+  elseif cmd == "clear_obstacles" then
+    return actions.start_clear_obstacles(char, req)
   elseif cmd == "craft" then
     return actions.start_craft(char, req)
   elseif cmd == "place_entity" then
