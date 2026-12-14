@@ -330,13 +330,25 @@ function obs.collect_nearby_entities(surface, force, origin, radius, agent_unit_
         entry.drop_target_unit_number = dt.unit_number
       end
     end
+    if e.type == "inserter" then
+      local ok_pp, pp = pcall(function() return e.pickup_position end)
+      if ok_pp and pp and pp.x ~= nil and pp.y ~= nil then
+        entry.pickup_position = {x = round2(pp.x), y = round2(pp.y)}
+      end
+      local ok_pt, pt = pcall(function() return e.pickup_target end)
+      if ok_pt and pt and pt.valid and pt.unit_number then
+        entry.pickup_target_unit_number = pt.unit_number
+      end
+    end
     if e.type == "mining-drill" then
       local ok_mt, mt = pcall(function() return e.mining_target end)
       if ok_mt and mt and mt.valid and mt.name then
         entry.mining_target = mt.name
       end
     end
-    if e.type == "generator" or e.type == "lab" or e.type == "electric-pole" or e.type == "assembling-machine" then
+    if e.type == "generator" or e.type == "lab" or e.type == "electric-pole"
+      or e.type == "assembling-machine" or e.type == "inserter"
+    then
       local ok_net, net_id = pcall(function() return e.electric_network_id end)
       if ok_net and net_id ~= nil then
         entry.electric_network_id = net_id
@@ -703,9 +715,15 @@ function obs.collect_tech_tree(force, prod_stats, max_entries)
     end
   end
 
+  local tech_prio = {
+    ["automation"] = 1,
+    ["logistics"] = 2,
+    ["electric-mining-drill"] = 3,
+  }
   table.sort(available_techs, function(a, b)
-    if a == "automation" and b ~= "automation" then return true end
-    if b == "automation" and a ~= "automation" then return false end
+    local pa = tech_prio[a] or 99
+    local pb = tech_prio[b] or 99
+    if pa ~= pb then return pa < pb end
     return a < b
   end)
 

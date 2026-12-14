@@ -17,7 +17,9 @@ from typing import Any, Mapping, Sequence
 from .factorio_recipes import (
     adjacent_furnace_center,
     boiler_steam_engine_center,
+    inserter_direction_for_transfer,
     is_drill_feeding_furnace,
+    red_science_auto_layout,
     steam_power_layout,
 )
 
@@ -145,12 +147,51 @@ DEFAULT_STARTER_RECIPES: frozenset[str] = frozenset(
 )
 
 ASSEMBLER_DEFAULT_RECIPES: tuple[str, ...] = (
-    "iron-gear-wheel",
-    "copper-cable",
-    "electronic-circuit",
     "automation-science-pack",
+    "iron-gear-wheel",
+    "electronic-circuit",
+    "copper-cable",
     "transport-belt",
     "inserter",
+)
+
+# Intermediate / pack / infrastructure recipes that benefit from 5x / 10x player-equivalent bulk crafting.
+BULK_CRAFT_RECIPES: frozenset[str] = frozenset(
+    {
+        "automation-science-pack",
+        "electronic-circuit",
+        "iron-gear-wheel",
+        "copper-cable",
+        "pipe",
+        "transport-belt",
+        "inserter",
+        "small-electric-pole",
+        "stone-furnace",
+    }
+)
+
+# High-priority bulk recipes emitted alongside x1 in the primary craft pass.
+PRIMARY_BULK_CRAFT_RECIPES: frozenset[str] = frozenset(
+    {
+        "automation-science-pack",
+        "electronic-circuit",
+        "iron-gear-wheel",
+        "copper-cable",
+        "pipe",
+        "transport-belt",
+        "inserter",
+    }
+)
+
+# Key automation / logistics items allowed for insertion into player-placed non-delivery chests.
+CHEST_AUTOMATION_ITEMS: tuple[str, ...] = (
+    "copper-plate",
+    "iron-gear-wheel",
+    "iron-plate",
+    "electronic-circuit",
+    "automation-science-pack",
+    "copper-cable",
+    "coal",
 )
 
 
@@ -302,6 +343,9 @@ class CandidateActionGenerator:
         *,
         max_candidates: int = 16,
         mine_batch_size: int = 5,
+        mine_batch_sizes: Sequence[int] | None = None,
+        insert_take_cap: int = 50,
+        craft_batch_sizes: Sequence[int] = (1, 5, 10),
         wait_working_ticks: int = 240,
         wait_idle_ticks: int = 60,
         use_ai_coords: bool = False,
@@ -310,10 +354,36 @@ class CandidateActionGenerator:
             raise ValueError("max_candidates must be in [1, 64]")
         if mine_batch_size < 1:
             raise ValueError("mine_batch_size must be positive")
+        if insert_take_cap < 1:
+            raise ValueError("insert_take_cap must be positive")
         if wait_working_ticks < 1 or wait_idle_ticks < 1:
             raise ValueError("wait ticks must be positive")
+        if mine_batch_sizes is None:
+            raw_mine_sizes = [mine_batch_size, 15, 25]
+        else:
+            raw_mine_sizes = [int(s) for s in mine_batch_sizes]
+            if not raw_mine_sizes:
+                raise ValueError("mine_batch_sizes must be non-empty")
+        dedup_mine: list[int] = []
+        for s in raw_mine_sizes:
+            if s < 1 or s > 50:
+                raise ValueError("mine_batch_sizes entries must be in [1, 50]")
+            if s not in dedup_mine:
+                dedup_mine.append(s)
+        dedup_craft: list[int] = []
+        for c in craft_batch_sizes:
+            ci = int(c)
+            if ci < 1 or ci > 50:
+                raise ValueError("craft_batch_sizes entries must be in [1, 50]")
+            if ci not in dedup_craft:
+                dedup_craft.append(ci)
+        if not dedup_craft:
+            dedup_craft = [1]
         self.max_candidates = max_candidates
-        self.mine_batch_size = mine_batch_size
+        self.mine_batch_size = int(dedup_mine[0])
+        self.mine_batch_sizes = tuple(dedup_mine)
+        self.insert_take_cap = int(insert_take_cap)
+        self.craft_batch_sizes = tuple(sorted(dedup_craft))
         self.wait_working_ticks = wait_working_ticks
         self.wait_idle_ticks = wait_idle_ticks
         self.use_ai_coords = bool(use_ai_coords)
@@ -561,14 +631,15 @@ class CandidateActionGenerator:
                 qty = int(output_inv[item_name])
                 if qty <= 0:
                     continue
+                take_qty = min(qty, self.insert_take_cap)
                 act = {
                     "cmd": "take_item",
                     "unit_number": un,
                     "item": item_name,
-                    "count": qty,
+                    "count": take_qty,
                     "inventory_type": "output",
                 }
-                desc = f"take_item {item_name} x{qty} from {ename} #{un} output (dist={_round2(dist)})"
+                desc = f"take_item {item_name} x{take_qty} from {ename} #{un} output (dist={_round2(dist)})"
                 out.append((desc, act))
 
             if un not in delivery_un_set:
@@ -577,7 +648,7 @@ class CandidateActionGenerator:
                     qty = int(chest_inv[item_name])
                     if qty <= 0:
                         continue
-                    take_qty = min(qty, 20)
+                    take_qty = min(qty, self.insert_take_cap)
                     act = {
                         "cmd": "take_item",
                         "unit_number": un,
@@ -610,6 +681,17 @@ class CandidateActionGenerator:
             nonlocal seq
             prioritized.append((prio, seq, desc, act))
             seq += 1
+
+        reachable_furnaces = sum(
+            1
+            for e in entities
+            if float(e.get("distance", 1e9)) <= reach
+            and (str(e.get("type", "")) == "furnace" or "furnace" in str(e.get("name", "")))
+        )
+        has_nearby_automation = any(
+            str(e.get("type", "")) in ("assembling-machine", "inserter")
+            for e in entities
+        )
 
         for e in entities:
             dist = float(e.get("distance", 1e9))
@@ -649,7 +731,7 @@ class CandidateActionGenerator:
                     delivery_inserted = True
                 continue
 
-            # Furnace: fuel + compatible smeltable input
+            # Furnace: fuel + compatible smeltable input (bulk up to insert_take_cap=50)
             if etype == "furnace" or "furnace" in ename:
                 fuel_inv = invs.get("fuel") or {}
                 fuel_total = sum(int(v) for v in fuel_inv.values())
@@ -658,7 +740,7 @@ class CandidateActionGenerator:
                     for fuel in FUEL_ITEMS:
                         have = inv.get(fuel, 0)
                         if have > 0:
-                            qty = min(have, 5)
+                            qty = min(have, min(10, self.insert_take_cap))
                             act = {
                                 "cmd": "insert_item",
                                 "unit_number": un,
@@ -683,7 +765,7 @@ class CandidateActionGenerator:
                         continue
                     if existing_inputs and ore not in existing_inputs:
                         continue
-                    qty = min(have, 10)
+                    qty = min(have, self.insert_take_cap)
                     act = {
                         "cmd": "insert_item",
                         "unit_number": un,
@@ -696,6 +778,22 @@ class CandidateActionGenerator:
                         f"(status={status or 'unknown'}, dist={_round2(dist)})"
                     )
                     _push(2, desc, act)
+                    # When 2+ furnaces are reachable and holding >=20 ore, also offer half-split for parallel smelting
+                    if reachable_furnaces >= 2 and have >= 20:
+                        split_qty = min(have // 2, 25)
+                        if 0 < split_qty < qty:
+                            _push(
+                                3,
+                                f"insert_item {ore} x{split_qty} input (split) into {ename} #{un} "
+                                f"(status={status or 'unknown'}, dist={_round2(dist)})",
+                                {
+                                    "cmd": "insert_item",
+                                    "unit_number": un,
+                                    "item": ore,
+                                    "count": split_qty,
+                                    "inventory_type": "input",
+                                },
+                            )
                 continue
 
             # Burner drills / burner inserters / boilers: fuel
@@ -704,10 +802,11 @@ class CandidateActionGenerator:
                 fuel_total = sum(int(v) for v in fuel_inv.values())
                 needs_fuel = fuel_total == 0 and (status == "no_fuel" or burner_j <= 0.0)
                 if fuel_total < 50:
+                    fuel_cap = min(25 if etype == "boiler" else 10, self.insert_take_cap)
                     for fuel in FUEL_ITEMS:
                         have = inv.get(fuel, 0)
                         if have > 0:
-                            qty = min(have, 5)
+                            qty = min(have, fuel_cap)
                             act = {
                                 "cmd": "insert_item",
                                 "unit_number": un,
@@ -723,7 +822,7 @@ class CandidateActionGenerator:
                             break
                 continue
 
-            # Assembling machine: insert recipe ingredients
+            # Assembling machine: insert recipe ingredients (up to insert_take_cap=50)
             if etype == "assembling-machine":
                 recipe = e.get("recipe")
                 if isinstance(recipe, str) and recipe in HAND_CRAFT_RECIPES:
@@ -731,7 +830,7 @@ class CandidateActionGenerator:
                     for ing_name in sorted(ings.keys()):
                         have = inv.get(ing_name, 0)
                         if have > 0:
-                            qty = min(have, max(ings[ing_name] * 2, 5))
+                            qty = min(have, self.insert_take_cap)
                             act = {
                                 "cmd": "insert_item",
                                 "unit_number": un,
@@ -746,12 +845,12 @@ class CandidateActionGenerator:
                             _push(2, desc, act)
                 continue
 
-            # Lab: science packs
+            # Lab: science packs (up to insert_take_cap=50)
             if etype == "lab":
                 for pack in SCIENCE_PACK_ITEMS:
                     have = inv.get(pack, 0)
                     if have > 0:
-                        qty = min(have, 5)
+                        qty = min(have, self.insert_take_cap)
                         act = {
                             "cmd": "insert_item",
                             "unit_number": un,
@@ -761,6 +860,24 @@ class CandidateActionGenerator:
                         }
                         desc = f"insert_item {pack} x{qty} into {ename} #{un} (dist={_round2(dist)})"
                         _push(1, desc, act)
+                continue
+
+            # Non-delivery player container (wooden-chest / iron-chest): allow loading automation feed items
+            if etype in ("container", "logistic-container") and un not in delivery_un_set:
+                prio_chest = 2 if has_nearby_automation else 3
+                for item_name in CHEST_AUTOMATION_ITEMS:
+                    have = inv.get(item_name, 0)
+                    if have > 0:
+                        qty = min(have, self.insert_take_cap)
+                        act = {
+                            "cmd": "insert_item",
+                            "unit_number": un,
+                            "item": item_name,
+                            "count": qty,
+                            "inventory_type": "chest",
+                        }
+                        desc = f"insert_item {item_name} x{qty} into {ename} #{un} chest (dist={_round2(dist)})"
+                        _push(prio_chest, desc, act)
 
         prioritized.sort(key=lambda item: (item[0], item[1]))
         for _prio, _seq, desc, act in prioritized:
@@ -796,6 +913,14 @@ class CandidateActionGenerator:
         engines = [e for e in live_entities if str(e.get("name") or "") == "steam-engine"]
         poles = [e for e in live_entities if str(e.get("type") or "") == "electric-pole" or "electric-pole" in str(e.get("name") or "")]
         labs = [e for e in live_entities if str(e.get("name") or "") == "lab" or str(e.get("type") or "") == "lab"]
+        assemblers = [e for e in live_entities if str(e.get("type") or "") == "assembling-machine" or "assembling-machine" in str(e.get("name") or "")]
+        inserters = [e for e in live_entities if str(e.get("type") or "") == "inserter" or "inserter" in str(e.get("name") or "")]
+
+        # Determine inland side away from shoreline pump for red-science automation cell geometry.
+        _opposite_side = {"west": "east", "east": "west", "north": "south", "south": "north"}
+        inland_side = _opposite_side.get(
+            str(pumps[0].get("direction") or "").lower() if pumps else "", "east"
+        )
 
         for item_name in sorted(inv.keys()):
             if inv[item_name] <= 0:
@@ -968,7 +1093,40 @@ class CandidateActionGenerator:
                             )
                 elif item_name == "small-electric-pole":
                     placed_pole_hint = False
-                    if engines and labs:
+                    # If an assembling-machine or inserter is unpowered, prioritize powering the automation cell
+                    unpowered_auto = [
+                        e
+                        for e in (assemblers + inserters)
+                        if str(e.get("status") or "") == "no_power"
+                    ]
+                    if unpowered_auto and labs:
+                        lpos = labs[0].get("position") or {}
+                        if "x" in lpos and "y" in lpos:
+                            try:
+                                pspec = red_science_auto_layout(
+                                    float(lpos["x"]), float(lpos["y"]), side=inland_side
+                                )["small-electric-pole"]
+                                pdist = math.hypot(pspec["x"] - ax, pspec["y"] - ay)
+                                if pdist <= build_dist:
+                                    out.append(
+                                        (
+                                            f"place_entity small-electric-pole powering assembler/inserters "
+                                            f"(x={pspec['x']}, y={pspec['y']}, dist={_round2(pdist)})",
+                                            {
+                                                "cmd": "place_entity",
+                                                "item": "small-electric-pole",
+                                                "x": pspec["x"],
+                                                "y": pspec["y"],
+                                                "direction": "north",
+                                                "find_non_colliding": True,
+                                                "search_radius": 3,
+                                            },
+                                        )
+                                    )
+                                    placed_pole_hint = True
+                            except ValueError:
+                                pass
+                    if not placed_pole_hint and engines and labs:
                         epos = engines[0].get("position") or {}
                         lpos = labs[0].get("position") or {}
                         if "x" in epos and "y" in epos and "x" in lpos and "y" in lpos:
@@ -1018,6 +1176,121 @@ class CandidateActionGenerator:
                                     )
                             except ValueError:
                                 pass
+                elif item_name == "assembling-machine-1" and labs:
+                    lpos = labs[0].get("position") or {}
+                    if "x" in lpos and "y" in lpos:
+                        try:
+                            aspec = red_science_auto_layout(
+                                float(lpos["x"]), float(lpos["y"]), side=inland_side
+                            )["assembling-machine-1"]
+                            adist = math.hypot(aspec["x"] - ax, aspec["y"] - ay)
+                            if adist <= build_dist:
+                                out.append(
+                                    (
+                                        f"place_entity assembling-machine-1 in red-science cell near lab "
+                                        f"(x={aspec['x']}, y={aspec['y']}, dist={_round2(adist)})",
+                                        {
+                                            "cmd": "place_entity",
+                                            "item": "assembling-machine-1",
+                                            "x": aspec["x"],
+                                            "y": aspec["y"],
+                                            "direction": "north",
+                                            "find_non_colliding": False,
+                                        },
+                                    )
+                                )
+                        except ValueError:
+                            pass
+                elif item_name in {"inserter", "burner-inserter"} and assemblers:
+                    asm = assemblers[0]
+                    apos = asm.get("position") or {}
+                    if "x" in apos and "y" in apos:
+                        asm_x, asm_y = float(apos["x"]), float(apos["y"])
+                        asm_un = asm.get("unit_number")
+                        has_out_ins = any(
+                            ins.get("pickup_target_unit_number") == asm_un
+                            for ins in inserters
+                        )
+                        has_in_ins = any(
+                            ins.get("drop_target_unit_number") == asm_un
+                            for ins in inserters
+                        )
+                        # Output inserter: assembler -> lab
+                        if labs and not has_out_ins:
+                            lpos = labs[0].get("position") or {}
+                            if "x" in lpos and "y" in lpos:
+                                lx, ly = float(lpos["x"]), float(lpos["y"])
+                                mx = _round2((asm_x + lx) / 2.0)
+                                my = _round2((asm_y + ly) / 2.0)
+                                if math.hypot(mx - ax, my - ay) <= build_dist and math.hypot(asm_x - lx, asm_y - ly) <= 4.5:
+                                    idir = inserter_direction_for_transfer((asm_x, asm_y), (lx, ly))
+                                    out.append(
+                                        (
+                                            f"place_entity {item_name} feeding lab from assembler #{asm_un} "
+                                            f"(x={mx}, y={my}, dir={idir}, dist={_round2(math.hypot(mx - ax, my - ay))})",
+                                            {
+                                                "cmd": "place_entity",
+                                                "item": item_name,
+                                                "x": mx,
+                                                "y": my,
+                                                "direction": idir,
+                                                "find_non_colliding": False,
+                                            },
+                                        )
+                                    )
+                        # Input inserter: chest/supply side -> assembler
+                        if not has_in_ins:
+                            if labs:
+                                lpos = labs[0].get("position") or {}
+                                if "x" in lpos and "y" in lpos:
+                                    try:
+                                        cell = red_science_auto_layout(
+                                            float(lpos["x"]), float(lpos["y"]), side=inland_side
+                                        )
+                                        ispec = cell["input_inserter"]
+                                        idist = math.hypot(ispec["x"] - ax, ispec["y"] - ay)
+                                        if idist <= build_dist:
+                                            out.append(
+                                                (
+                                                    f"place_entity {item_name} feeding assembler #{asm_un} from input side "
+                                                    f"(x={ispec['x']}, y={ispec['y']}, dir={ispec['direction']}, dist={_round2(idist)})",
+                                                    {
+                                                        "cmd": "place_entity",
+                                                        "item": item_name,
+                                                        "x": ispec["x"],
+                                                        "y": ispec["y"],
+                                                        "direction": ispec["direction"],
+                                                        "find_non_colliding": False,
+                                                    },
+                                                )
+                                            )
+                                    except ValueError:
+                                        pass
+                elif item_name in {"wooden-chest", "iron-chest", "steel-chest"} and assemblers and labs:
+                    lpos = labs[0].get("position") or {}
+                    if "x" in lpos and "y" in lpos:
+                        try:
+                            cspec = red_science_auto_layout(
+                                float(lpos["x"]), float(lpos["y"]), side=inland_side
+                            )["input_chest"]
+                            cdist = math.hypot(cspec["x"] - ax, cspec["y"] - ay)
+                            if cdist <= build_dist:
+                                out.append(
+                                    (
+                                        f"place_entity {item_name} at red-science input inserter pickup "
+                                        f"(x={cspec['x']}, y={cspec['y']}, dist={_round2(cdist)})",
+                                        {
+                                            "cmd": "place_entity",
+                                            "item": item_name,
+                                            "x": cspec["x"],
+                                            "y": cspec["y"],
+                                            "direction": "north",
+                                            "find_non_colliding": False,
+                                        },
+                                    )
+                                )
+                        except ValueError:
+                            pass
                 elif item_name == "lab":
                     if pumps:
                         ppos = pumps[0].get("position") or {}
@@ -1094,6 +1367,7 @@ class CandidateActionGenerator:
     ) -> None:
         required_map = scenario.get("required") or {}
         delivered_map = scenario.get("delivered") or {}
+        visible_entries: list[tuple[str, float]] = []
         seen_names: set[str] = set()
         ordered = sorted(
             nearby_resources,
@@ -1105,8 +1379,14 @@ class CandidateActionGenerator:
                 continue
             seen_names.add(rname)
             dist = _round2(float(res.get("distance", 0.0)))
+            visible_entries.append((rname, dist))
+
+        def _mine_ticks(cnt: int) -> int:
+            return max(1800, cnt * 120 + 1200)
+
+        # Pass 1: primary batch size (default 5, or smaller exact scenario shortfall) for each visible resource.
+        for rname, dist in visible_entries:
             count = self.mine_batch_size
-            # If scenario specifies an exact remaining shortfall smaller than batch, stay clean & legal.
             if rname in required_map:
                 rem = max(0, int(required_map[rname]) - int(delivered_map.get(rname, 0)) - inv.get(rname, 0))
                 if 0 < rem < count:
@@ -1115,10 +1395,49 @@ class CandidateActionGenerator:
                 "cmd": "mine_nearest",
                 "resource_name": rname,
                 "count": count,
-                "max_ticks": 1800,
+                "max_ticks": _mine_ticks(count),
             }
             desc = f"mine_nearest {rname} x{count} (dist={dist})"
             out.append((desc, act))
+
+        # Expose legal tree chopping for wood (1 tree = 4 wood) when trees exist.
+        if (
+            nearby_wood is not None
+            and "wood" not in seen_names
+            and ("small-electric-pole" in enabled_recipes or "wooden-chest" in enabled_recipes or inv.get("wood", 0) < 4)
+        ):
+            wdist = _round2(float(nearby_wood.get("distance", 0.0)))
+            out.append(
+                (
+                    f"mine_nearest wood x4 from nearest tree (dist={wdist})",
+                    {
+                        "cmd": "mine_nearest",
+                        "resource_name": "wood",
+                        "count": 4,
+                        "max_ticks": 1800,
+                    },
+                )
+            )
+
+        # Pass 2 & 3: player-equivalent bulk mining batches (e.g. x25, then x15) ordered cleanly so both
+        # small and bulk options stay in budget without exploding the candidate list.
+        extra_batches = [b for b in self.mine_batch_sizes if b != self.mine_batch_size]
+        # Prefer largest bulk batch first (e.g. 25) then medium (15) so tight budgets still expose small+bulk.
+        extra_batches_ordered = sorted(extra_batches, reverse=True)
+        for batch in extra_batches_ordered:
+            for rname, dist in visible_entries:
+                if rname in required_map:
+                    rem = max(0, int(required_map[rname]) - int(delivered_map.get(rname, 0)) - inv.get(rname, 0))
+                    if rem <= self.mine_batch_size:
+                        continue
+                act = {
+                    "cmd": "mine_nearest",
+                    "resource_name": rname,
+                    "count": batch,
+                    "max_ticks": _mine_ticks(batch),
+                }
+                desc = f"mine_nearest {rname} x{batch} bulk (dist={dist})"
+                out.append((desc, act))
 
         # `mine_nearest` supports search_radius=160 while `obs.lua` scans radius=96 by default.
         # On Nauvis freeplay (when resources exist), expose core starter ores for extended search.
@@ -1127,45 +1446,38 @@ class CandidateActionGenerator:
             and surface in ("", "nauvis")
             and scenario.get("level_name") in (None, "freeplay")
         ):
-            for core_res in ("coal", "iron-ore", "stone", "copper-ore"):
-                if core_res in seen_names:
-                    continue
+            missing_core = [c for c in ("coal", "iron-ore", "stone", "copper-ore") if c not in seen_names]
+            for core_res in missing_core:
                 seen_names.add(core_res)
                 act = {
                     "cmd": "mine_nearest",
                     "resource_name": core_res,
                     "count": self.mine_batch_size,
-                    "max_ticks": 1800,
+                    "max_ticks": _mine_ticks(self.mine_batch_size),
                 }
                 desc = f"mine_nearest {core_res} x{self.mine_batch_size} (extended search<=160t)"
                 out.append((desc, act))
-
-        # Expose legal tree chopping for wood (needed for small-electric-pole / wooden-chest) when trees exist.
-        if (
-            nearby_wood is not None
-            and "wood" not in seen_names
-            and ("small-electric-pole" in enabled_recipes or inv.get("wood", 0) < 2)
-        ):
-            wdist = _round2(float(nearby_wood.get("distance", 0.0)))
-            out.append(
-                (
-                    f"mine_nearest wood x2 from nearest tree (dist={wdist})",
-                    {
+            if extra_batches_ordered:
+                top_bulk = extra_batches_ordered[0]
+                for core_res in missing_core:
+                    act = {
                         "cmd": "mine_nearest",
-                        "resource_name": "wood",
-                        "count": 2,
-                        "max_ticks": 1800,
-                    },
-                )
-            )
+                        "resource_name": core_res,
+                        "count": top_bulk,
+                        "max_ticks": _mine_ticks(top_bulk),
+                    }
+                    desc = f"mine_nearest {core_res} x{top_bulk} bulk (extended search<=160t)"
+                    out.append((desc, act))
 
     _CRAFT_PRIORITY: tuple[str, ...] = (
         "automation-science-pack",
+        "assembling-machine-1",
         "lab",
         "offshore-pump",
         "boiler",
         "steam-engine",
         "small-electric-pole",
+        "inserter",
         "burner-mining-drill",
         "stone-furnace",
         "electronic-circuit",
@@ -1173,10 +1485,9 @@ class CandidateActionGenerator:
         "iron-gear-wheel",
         "transport-belt",
         "pipe",
-        "burner-inserter",
-        "inserter",
         "wooden-chest",
         "iron-chest",
+        "burner-inserter",
     )
 
     def _collect_craft_candidates(
@@ -1187,26 +1498,61 @@ class CandidateActionGenerator:
     ) -> None:
         if not inv:
             return
+        max_cap = max(self.craft_batch_sizes) if self.craft_batch_sizes else 10
         priority_rank = {name: idx for idx, name in enumerate(self._CRAFT_PRIORITY)}
         ordered_recipes = sorted(
             HAND_CRAFT_RECIPES.keys(),
             key=lambda r: (priority_rank.get(r, len(priority_rank)), r),
         )
+        secondary: list[tuple[str, dict[str, Any]]] = []
         for recipe_name in ordered_recipes:
             if recipe_name not in enabled_recipes:
                 continue
-            max_cnt = max_craftable_count(recipe_name, inv, enabled_recipes, cap=5)
+            max_cnt = max_craftable_count(recipe_name, inv, enabled_recipes, cap=max_cap)
             if max_cnt <= 0:
                 continue
-            craft_cnt = 1
-            act = {
-                "cmd": "craft",
-                "recipe": recipe_name,
-                "count": craft_cnt,
-                "max_ticks": 1800,
-            }
-            desc = f"craft {recipe_name} x{craft_cnt} (max_craftable={max_cnt})"
-            out.append((desc, act))
+            # Always keep x1 available so the agent can craft exact counts without over-consuming plates.
+            out.append(
+                (
+                    f"craft {recipe_name} x1 (max_craftable={max_cnt})",
+                    {
+                        "cmd": "craft",
+                        "recipe": recipe_name,
+                        "count": 1,
+                        "max_ticks": 1800,
+                    },
+                )
+            )
+            if recipe_name in BULK_CRAFT_RECIPES:
+                eligible_bulk = [b for b in sorted(self.craft_batch_sizes, reverse=True) if b > 1 and max_cnt >= b]
+                if eligible_bulk:
+                    top_b = eligible_bulk[0]
+                    top_entry = (
+                        f"craft {recipe_name} x{top_b} bulk (max_craftable={max_cnt})",
+                        {
+                            "cmd": "craft",
+                            "recipe": recipe_name,
+                            "count": top_b,
+                            "max_ticks": max(1800, top_b * 600),
+                        },
+                    )
+                    if recipe_name in PRIMARY_BULK_CRAFT_RECIPES:
+                        out.append(top_entry)
+                    else:
+                        secondary.append(top_entry)
+                    for mid_b in eligible_bulk[1:]:
+                        secondary.append(
+                            (
+                                f"craft {recipe_name} x{mid_b} bulk (max_craftable={max_cnt})",
+                                {
+                                    "cmd": "craft",
+                                    "recipe": recipe_name,
+                                    "count": mid_b,
+                                    "max_ticks": max(1800, mid_b * 600),
+                                },
+                            )
+                        )
+        out.extend(secondary)
 
     @staticmethod
     def _entity_walk_purpose(
@@ -1268,9 +1614,27 @@ class CandidateActionGenerator:
         if ename == "steam-engine" and (inv.get("small-electric-pole", 0) > 0 or inv.get("lab", 0) > 0):
             return "connect power/lab"
         if etype == "lab" or ename == "lab":
+            parts_lab: list[str] = []
             held_packs = [p for p in SCIENCE_PACK_ITEMS if inv.get(p, 0) > 0]
             if held_packs:
-                return f"insert {'/'.join(held_packs)}"
+                parts_lab.append(f"insert {'/'.join(held_packs)}")
+            if inv.get("assembling-machine-1", 0) > 0 or inv.get("inserter", 0) > 0:
+                parts_lab.append("place red-science automation")
+            return "; ".join(parts_lab) if parts_lab else None
+        if etype == "assembling-machine" or "assembling-machine" in ename:
+            parts_asm: list[str] = []
+            if not entity.get("recipe"):
+                parts_asm.append("set_recipe")
+            else:
+                rname = str(entity.get("recipe"))
+                if rname in HAND_CRAFT_RECIPES:
+                    ings, _ = HAND_CRAFT_RECIPES[rname]
+                    held_ings = [k for k in sorted(ings.keys()) if inv.get(k, 0) > 0]
+                    if held_ings:
+                        parts_asm.append(f"insert {'/'.join(held_ings)}")
+            if inv.get("inserter", 0) > 0 or inv.get("wooden-chest", 0) > 0 or inv.get("small-electric-pole", 0) > 0:
+                parts_asm.append("connect inserter/power")
+            return "; ".join(parts_asm) if parts_asm else None
         return None
 
     def _collect_walk_candidates(
@@ -1530,17 +1894,20 @@ class CandidateActionGenerator:
                 continue
             if e.get("type") == "assembling-machine" and not e.get("recipe"):
                 un = int(e["unit_number"])
+                added_r = 0
                 for rname in ASSEMBLER_DEFAULT_RECIPES:
                     if rname in enabled_recipes:
                         act = {"cmd": "set_recipe", "unit_number": un, "recipe": rname}
                         desc = f"set_recipe {rname} on {e.get('name', 'assembler')} #{un}"
                         out.append((desc, act))
-                        break
+                        added_r += 1
+                        if added_r >= 3:
+                            break
 
         research = state.get("research") or {}
         avail_techs = state.get("available_technologies")
         if research.get("current") is None and isinstance(avail_techs, Sequence):
-            for tech in avail_techs[:2]:
+            for tech in avail_techs[:3]:
                 if isinstance(tech, str) and tech:
                     act = {"cmd": "start_research", "tech_name": tech}
                     desc = f"start_research {tech}"
@@ -1558,8 +1925,14 @@ class CandidateActionGenerator:
             e.get("status") == "working"
             and (
                 sum(int(v) for v in ((e.get("inventories") or {}).get("input") or {}).values()) >= 5
-                or str(e.get("type") or "") in ("mining-drill", "lab")
+                or str(e.get("type") or "") in ("mining-drill", "lab", "assembling-machine")
             )
+            for e in entities
+        )
+        lab_researching_bulk = any(
+            e.get("status") == "working"
+            and str(e.get("type") or "") == "lab"
+            and sum(int(v) for v in ((e.get("inventories") or {}).get("input") or {}).values()) >= 3
             for e in entities
         )
 
@@ -1571,10 +1944,17 @@ class CandidateActionGenerator:
                     {"cmd": "wait_ticks", "ticks": ticks},
                 )
             )
-            if heavy_working and ticks < 1200:
+            if lab_researching_bulk and ticks < 1800:
                 out.append(
                     (
-                        "wait_ticks 1200 (bulk smelting/mining/research batch: ~20s)",
+                        "wait_ticks 1800 (bulk lab research progress: ~30s)",
+                        {"cmd": "wait_ticks", "ticks": 1800},
+                    )
+                )
+            elif heavy_working and ticks < 1200:
+                out.append(
+                    (
+                        "wait_ticks 1200 (bulk smelting/mining/assembly/research batch: ~20s)",
                         {"cmd": "wait_ticks", "ticks": 1200},
                     )
                 )

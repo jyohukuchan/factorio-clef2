@@ -85,7 +85,53 @@ local function accessible(char, target)
     and (target.force == char.force or (target.name == "red-chest" and script.level.level_name == "supply"))
 end
 
-local function find_nearest_mineable(surface, origin, resource_name, radius)
+local NON_OBSTRUCTING_MINING_TYPES = {
+  ["resource"] = true,
+  ["character"] = true,
+  ["corpse"] = true,
+  ["smoke-with-trigger"] = true,
+  ["fire"] = true,
+  ["particle-source"] = true,
+  ["beam"] = true,
+  ["flying-text"] = true,
+  ["deconstructible-tile-proxy"] = true,
+  ["highlight-box"] = true,
+  ["speech-bubble"] = true,
+  ["sticker"] = true,
+}
+
+local function tile_pos_key(pos)
+  return string.format("%.2f:%.2f", pos.x, pos.y)
+end
+
+local function is_resource_tile_obstructed(surface, res_entity, char)
+  if not res_entity or not res_entity.valid or res_entity.type ~= "resource" then
+    return false
+  end
+  local p = res_entity.position
+  local pad = 0.35
+  local overlapping = surface.find_entities_filtered{
+    area = {{p.x - pad, p.y - pad}, {p.x + pad, p.y + pad}}
+  }
+  for _, other in ipairs(overlapping) do
+    if other and other.valid and other ~= res_entity and other ~= char
+      and not NON_OBSTRUCTING_MINING_TYPES[other.type]
+    then
+      return true
+    end
+  end
+  local at_point = surface.find_entities_filtered{position = p}
+  for _, other in ipairs(at_point) do
+    if other and other.valid and other ~= res_entity and other ~= char
+      and not NON_OBSTRUCTING_MINING_TYPES[other.type]
+    then
+      return true
+    end
+  end
+  return false
+end
+
+local function find_nearest_mineable(surface, origin, resource_name, radius, char, exclude_keys)
   local candidates = {}
   if resource_name == "wood" then
     candidates = surface.find_entities_filtered{
@@ -102,26 +148,40 @@ local function find_nearest_mineable(surface, origin, resource_name, radius)
     }
   end
 
-  local best = nil
-  local best_d2 = math.huge
+  local ranked = {}
   for _, e in ipairs(candidates) do
     if e.valid and e.minable_flag then
       local p = e.position
-      local dx = p.x - origin.x
-      local dy = p.y - origin.y
-      local d2 = dx * dx + dy * dy
-      if d2 < best_d2 then
-        best_d2 = d2
-        best = e
-      elseif d2 == best_d2 and best ~= nil then
-        -- Deterministic tie-break by position
-        if p.x < best.position.x or (p.x == best.position.x and p.y < best.position.y) then
-          best = e
-        end
+      local key = tile_pos_key(p)
+      if not (exclude_keys and exclude_keys[key]) then
+        local dx = p.x - origin.x
+        local dy = p.y - origin.y
+        ranked[#ranked + 1] = {
+          entity = e,
+          d2 = dx * dx + dy * dy,
+          x = p.x,
+          y = p.y,
+          key = key
+        }
       end
     end
   end
-  return best
+
+  table.sort(ranked, function(a, b)
+    if a.d2 ~= b.d2 then return a.d2 < b.d2 end
+    if a.x ~= b.x then return a.x < b.x end
+    return a.y < b.y
+  end)
+
+  for _, item in ipairs(ranked) do
+    local e = item.entity
+    if e.valid and e.minable_flag then
+      if resource_name == "wood" or not is_resource_tile_obstructed(surface, e, char) then
+        return e
+      end
+    end
+  end
+  return nil
 end
 
 local function step_walk_towards(char, target_pos, walk_state)
@@ -414,6 +474,12 @@ function actions.place_entity(char, params)
     local ok_dp, dp = pcall(function() return created.drop_position end)
     if ok_dp and dp and dp.x ~= nil and dp.y ~= nil then
       details.drop_position = {x = obs.round2(dp.x), y = obs.round2(dp.y)}
+    end
+  end
+  if created.type == "inserter" then
+    local ok_pp, pp = pcall(function() return created.pickup_position end)
+    if ok_pp and pp and pp.x ~= nil and pp.y ~= nil then
+      details.pickup_position = {x = obs.round2(pp.x), y = obs.round2(pp.y)}
     end
   end
   if created.type == "mining-drill" then
@@ -832,7 +898,8 @@ end
 function actions.start_mine_nearest(char, params)
   local rname = params.resource_name or params.name
   local count = math.floor(tonumber(params.count) or 1)
-  local max_ticks = math.floor(tonumber(params.max_ticks) or 1800)
+  local default_ticks = math.max(1800, count * 120 + 1200)
+  local max_ticks = math.floor(tonumber(params.max_ticks) or default_ticks)
   local search_radius = tonumber(params.search_radius) or 160
 
   if not rname then
@@ -845,7 +912,7 @@ function actions.start_mine_nearest(char, params)
   if rname ~= "wood" and (not prototypes.entity[rname] or prototypes.entity[rname].type ~= "resource") then
     return record_instant_result("mine_nearest", false, "failed", "unknown_resource", {})
   end
-  local target = find_nearest_mineable(char.surface, char.position, rname, search_radius)
+  local target = find_nearest_mineable(char.surface, char.position, rname, search_radius, char, nil)
   if not target then
     return record_instant_result("mine_nearest", false, "failed", "resource_not_found", {
       resource_name = rname,
@@ -868,6 +935,8 @@ function actions.start_mine_nearest(char, params)
     search_radius = search_radius,
     max_ticks = max_ticks,
     target_entity = target,
+    obstructed_tiles = {},
+    retarget_count = 0,
     walk_state = {
       last_check_tick = game.tick,
       last_check_pos = {x = char.position.x, y = char.position.y},
@@ -970,13 +1039,109 @@ function actions.start_craft(char, params)
     })
   end
 
+  local queued_crafts = {}
+  local cq = char.crafting_queue
+  if cq then
+    for _, entry in ipairs(cq) do
+      if entry and entry.recipe and entry.count and entry.count > 0 then
+        queued_crafts[#queued_crafts + 1] = {
+          recipe = entry.recipe,
+          count = entry.count
+        }
+      end
+    end
+  end
+  if #queued_crafts == 0 then
+    queued_crafts[1] = {recipe = recipe_name, count = started}
+  end
+
   return begin_async_action({
     type = "craft",
     recipe = recipe_name,
     count = count,
     started_count = started,
+    queued_crafts = queued_crafts,
     max_ticks = max_ticks
   })
+end
+
+-- Restore vanilla Factorio 2.1 LuaPlayer parity for headless NPC hand-crafting:
+-- Factorio's C++ engine omits item_production_statistics updates and craft-item
+-- research_trigger evaluation for detached character entities (no LuaPlayer).
+-- Only called AFTER char.begin_crafting genuinely consumed ingredients and finished.
+local function record_completed_hand_crafts(char, queued_crafts)
+  if not char or not char.valid or type(queued_crafts) ~= "table" then
+    return
+  end
+  local force = char.force
+  local surface = char.surface
+  local ok_stats, stats = pcall(function()
+    return force.get_item_production_statistics(surface)
+  end)
+  if not ok_stats or not stats then
+    return
+  end
+
+  local crafted_totals = {}
+  for _, item in ipairs(queued_crafts) do
+    local r = force.recipes[item.recipe]
+    local rcnt = tonumber(item.count) or 0
+    if r and rcnt > 0 then
+      for _, prod in ipairs(r.products or {}) do
+        if prod.type == "item" and prod.name then
+          local per = prod.amount or prod.amount_min or 1
+          local qty = math.floor(per * rcnt)
+          if qty > 0 then
+            pcall(function() stats.on_flow(prod.name, qty) end)
+            crafted_totals[prod.name] = (crafted_totals[prod.name] or 0) + qty
+          end
+        end
+      end
+      for _, ing in ipairs(r.ingredients or {}) do
+        if ing.type == "item" and ing.name and ing.amount and ing.amount > 0 then
+          local cqty = math.floor(ing.amount * rcnt)
+          if cqty > 0 then
+            pcall(function() stats.on_flow(ing.name, -cqty) end)
+          end
+        end
+      end
+    end
+  end
+
+  -- Evaluate craft-item trigger technologies whose prerequisites are all researched.
+  for _pass = 1, 4 do
+    local unlocked_any = false
+    for _, tech in pairs(force.technologies) do
+      if tech and tech.valid and tech.enabled and (not tech.researched) then
+        local ok_t, trig = pcall(function() return tech.prototype.research_trigger end)
+        if ok_t and trig and trig.type == "craft-item" then
+          local t_item = type(trig.item) == "table" and trig.item.name or trig.item
+          local t_cnt = tonumber(trig.count) or 1
+          if t_item and crafted_totals[t_item] and crafted_totals[t_item] > 0 then
+            local prereqs_ok = true
+            for _, pre in pairs(tech.prerequisites or {}) do
+              if not pre.researched then
+                prereqs_ok = false
+                break
+              end
+            end
+            if prereqs_ok then
+              local prev = 0
+              local ok_c, c_val = pcall(function() return stats.get_input_count(t_item) end)
+              if ok_c and c_val then prev = c_val end
+              if (prev + crafted_totals[t_item]) >= t_cnt then
+                tech.researched = true
+                unlocked_any = true
+              end
+            end
+          end
+        end
+      end
+    end
+    if not unlocked_any then
+      break
+    end
+  end
 end
 
 function actions.start_wait_ticks(params)
@@ -1077,8 +1242,10 @@ function actions.on_tick()
         })
         return
       else
-        -- Retarget next nearest resource tile
-        target = find_nearest_mineable(char.surface, char.position, act.resource_name, act.search_radius)
+        -- Retarget next nearest exposed resource tile
+        target = find_nearest_mineable(
+          char.surface, char.position, act.resource_name, act.search_radius, char, act.obstructed_tiles
+        )
         if not target then
           finish_action(false, "failed", "resource_depleted", {
             resource_name = act.resource_name,
@@ -1107,6 +1274,27 @@ function actions.on_tick()
       char.walking_state = {walking = false}
       char.update_selected_entity(target.position)
       if char.selected ~= target then
+        if act.type == "mine_nearest" then
+          act.obstructed_tiles = act.obstructed_tiles or {}
+          act.obstructed_tiles[tile_pos_key(target.position)] = true
+          act.retarget_count = (act.retarget_count or 0) + 1
+          if act.retarget_count <= 12 then
+            local alt = find_nearest_mineable(
+              char.surface, char.position, act.resource_name, act.search_radius, char, act.obstructed_tiles
+            )
+            if alt then
+              act.target_entity = alt
+              act.walk_state = {
+                last_check_tick = game.tick,
+                last_check_pos = {x = char.position.x, y = char.position.y},
+                stuck_count = 0,
+                avoid_step = 1,
+                avoid_until_tick = 0
+              }
+              return
+            end
+          end
+        end
         finish_action(false, "failed", "mining_target_obstructed", {})
         return
       end
@@ -1128,6 +1316,7 @@ function actions.on_tick()
 
   if act.type == "craft" then
     if char.crafting_queue_size == 0 then
+      record_completed_hand_crafts(char, act.queued_crafts)
       finish_action(true, "completed", nil, {
         recipe = act.recipe,
         crafted = act.started_count

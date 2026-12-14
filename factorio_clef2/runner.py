@@ -2403,6 +2403,266 @@ class Clef2OpenAIPolicy(Clef2SystemOnePolicy):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Deterministic Non-Cheating Progress Signature & Stall Tracker
+# ---------------------------------------------------------------------------
+
+
+def compute_progress_signature(
+    state: Mapping[str, Any],
+    *,
+    milestones: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Compute a deterministic, non-cheating progress snapshot from a Factorio observation.
+
+    Covers:
+    - cumulative production stats (`produced`)
+    - researched technologies & unlocked recipe count
+    - placed entity counts, fueled/working counts, configured assembler recipes, connected drills/inserters
+    - key inventory item holdings
+    - active research & progress ratio
+    - scenario delivery progress (for `base/supply`)
+    - optional milestone set
+    """
+    produced_raw = (state.get("production_stats") or {}).get("produced") or {}
+    produced = {
+        str(k): int(v)
+        for k, v in produced_raw.items()
+        if isinstance(v, (int, float)) and int(v) > 0
+    }
+
+    researched_techs = sorted(
+        str(t.get("name"))
+        for t in (state.get("tech_tree") or [])
+        if isinstance(t, Mapping) and t.get("researched") and t.get("name")
+    )
+    avail_recipes = state.get("available_recipes") or []
+    unlocked_recipe_count = len(avail_recipes) if isinstance(avail_recipes, Sequence) else 0
+
+    placed_counts: dict[str, int] = {}
+    fueled_counts: dict[str, int] = {}
+    working_counts: dict[str, int] = {}
+    force_summary = state.get("force_entity_summary") or {}
+    if isinstance(force_summary, Mapping) and force_summary:
+        for ename, rec in force_summary.items():
+            if not isinstance(rec, Mapping):
+                continue
+            key = str(ename)
+            cnt = int(rec.get("count") or 0)
+            fl = int(rec.get("fueled") or 0)
+            wk = int(rec.get("working") or 0)
+            if cnt > 0:
+                placed_counts[key] = cnt
+            if fl > 0:
+                fueled_counts[key] = fl
+            if wk > 0:
+                working_counts[key] = wk
+
+    nearby_entities = [e for e in (state.get("nearby_entities") or []) if isinstance(e, Mapping)]
+    if not placed_counts and nearby_entities:
+        for e in nearby_entities:
+            ename = str(e.get("name") or "")
+            if not ename or ename == "red-chest":
+                continue
+            placed_counts[ename] = placed_counts.get(ename, 0) + 1
+            st_val = str(e.get("status") or "")
+            invs = e.get("inventories") or {}
+            has_fuel = (
+                st_val == "working"
+                or int(e.get("fuel_count") or 0) > 0
+                or float(e.get("burner_fuel_j") or 0.0) > 0.0
+                or sum(int(v) for v in (invs.get("fuel") or {}).values()) > 0
+            )
+            if has_fuel:
+                fueled_counts[ename] = fueled_counts.get(ename, 0) + 1
+            if st_val == "working":
+                working_counts[ename] = working_counts.get(ename, 0) + 1
+
+    assembler_recipes: list[str] = []
+    connected_logistics = 0
+    entity_inputs_by_type: dict[str, int] = {}
+    for e in nearby_entities:
+        etype = str(e.get("type") or "")
+        ename = str(e.get("name") or "")
+        if etype == "assembling-machine" and e.get("recipe"):
+            assembler_recipes.append(str(e["recipe"]))
+        if etype in ("mining-drill", "inserter") and (
+            e.get("drop_target_unit_number") is not None
+            or e.get("pickup_target_unit_number") is not None
+        ):
+            connected_logistics += 1
+        invs = e.get("inventories") or {}
+        if etype == "lab":
+            packs = sum(int(v) for v in (invs.get("input") or {}).values())
+            if packs > 0:
+                entity_inputs_by_type["lab_packs"] = entity_inputs_by_type.get("lab_packs", 0) + packs
+        elif etype == "assembling-machine":
+            inp = sum(int(v) for v in (invs.get("input") or {}).values())
+            if inp > 0:
+                entity_inputs_by_type["assembler_input"] = entity_inputs_by_type.get("assembler_input", 0) + inp
+        elif etype in ("container", "logistic-container") and ename != "red-chest":
+            ch = sum(int(v) for v in (invs.get("chest") or {}).values())
+            if ch > 0:
+                entity_inputs_by_type["chest_items"] = entity_inputs_by_type.get("chest_items", 0) + ch
+
+    inv_raw = (state.get("agent") or {}).get("inventory") or {}
+    inventory = {
+        str(k): int(v)
+        for k, v in inv_raw.items()
+        if isinstance(v, (int, float)) and int(v) > 0
+    }
+
+    research = state.get("research") or {}
+    cur_res = str(research.get("current")) if research.get("current") else None
+    res_prog = round(float(research.get("progress") or 0.0), 4)
+
+    scenario = state.get("scenario_info") or {}
+    delivered_raw = scenario.get("delivered") or {}
+    scenario_delivered = {
+        str(k): int(v)
+        for k, v in delivered_raw.items()
+        if isinstance(v, (int, float)) and int(v) > 0
+    }
+    scenario_level = int(scenario.get("level") or 0)
+
+    return {
+        "produced": produced,
+        "produced_total": sum(produced.values()),
+        "researched_techs": researched_techs,
+        "unlocked_recipe_count": unlocked_recipe_count,
+        "placed_counts": dict(sorted(placed_counts.items())),
+        "fueled_counts": dict(sorted(fueled_counts.items())),
+        "working_counts": dict(sorted(working_counts.items())),
+        "assembler_recipes": sorted(set(assembler_recipes)),
+        "connected_logistics": connected_logistics,
+        "entity_inputs": dict(sorted(entity_inputs_by_type.items())),
+        "inventory": dict(sorted(inventory.items())),
+        "current_research": cur_res,
+        "research_progress": res_prog,
+        "scenario_level": scenario_level,
+        "scenario_delivered": dict(sorted(scenario_delivered.items())),
+        "milestones": sorted(set(str(m) for m in milestones)),
+    }
+
+
+class ProgressTracker:
+    """Tracks monotonic high-water-mark progress to detect true no-progress stalls without oscillation resets."""
+
+    def __init__(self, initial_state: Mapping[str, Any], *, initial_milestones: Sequence[str] = ()) -> None:
+        sig = compute_progress_signature(initial_state, milestones=initial_milestones)
+        self._hwm_produced: dict[str, int] = dict(sig["produced"])
+        self._hwm_techs: set[str] = set(sig["researched_techs"])
+        self._hwm_recipes: int = int(sig["unlocked_recipe_count"])
+        self._hwm_placed: dict[str, int] = dict(sig["placed_counts"])
+        self._hwm_fueled: dict[str, int] = dict(sig["fueled_counts"])
+        self._hwm_working: dict[str, int] = dict(sig["working_counts"])
+        self._hwm_asm_recipes: set[str] = set(sig["assembler_recipes"])
+        self._hwm_connected: int = int(sig["connected_logistics"])
+        self._hwm_entity_inputs: dict[str, int] = dict(sig["entity_inputs"])
+        self._hwm_inventory: dict[str, int] = dict(sig["inventory"])
+        self._hwm_research_started: set[str] = (
+            {sig["current_research"]} if sig["current_research"] else set()
+        )
+        self._hwm_research_progress: dict[str, float] = (
+            {sig["current_research"]: float(sig["research_progress"])}
+            if sig["current_research"]
+            else {}
+        )
+        self._hwm_scenario_level: int = int(sig["scenario_level"])
+        self._hwm_scenario_delivered: dict[str, int] = dict(sig["scenario_delivered"])
+        self._hwm_milestones: set[str] = set(sig["milestones"])
+
+        self.no_progress_streak: int = 0
+        self.max_no_progress_streak: int = 0
+        self.progress_steps: int = 0
+
+    @staticmethod
+    def _advance_int_map(hwm: dict[str, int], cur: Mapping[str, int]) -> bool:
+        progressed = False
+        for k, v in cur.items():
+            iv = int(v)
+            if iv > hwm.get(k, 0):
+                hwm[k] = iv
+                progressed = True
+        return progressed
+
+    def update(
+        self,
+        state: Mapping[str, Any],
+        *,
+        milestones: Sequence[str] = (),
+    ) -> tuple[bool, int, dict[str, Any]]:
+        """Compare `state` against monotonic high-water marks; return `(made_progress, streak, compact_summary)`."""
+        sig = compute_progress_signature(state, milestones=milestones)
+        progressed = False
+
+        if self._advance_int_map(self._hwm_produced, sig["produced"]):
+            progressed = True
+        new_techs = set(sig["researched_techs"]) - self._hwm_techs
+        if new_techs:
+            self._hwm_techs.update(new_techs)
+            progressed = True
+        if int(sig["unlocked_recipe_count"]) > self._hwm_recipes:
+            self._hwm_recipes = int(sig["unlocked_recipe_count"])
+            progressed = True
+        if self._advance_int_map(self._hwm_placed, sig["placed_counts"]):
+            progressed = True
+        if self._advance_int_map(self._hwm_fueled, sig["fueled_counts"]):
+            progressed = True
+        if self._advance_int_map(self._hwm_working, sig["working_counts"]):
+            progressed = True
+        new_asm_recipes = set(sig["assembler_recipes"]) - self._hwm_asm_recipes
+        if new_asm_recipes:
+            self._hwm_asm_recipes.update(new_asm_recipes)
+            progressed = True
+        if int(sig["connected_logistics"]) > self._hwm_connected:
+            self._hwm_connected = int(sig["connected_logistics"])
+            progressed = True
+        if self._advance_int_map(self._hwm_entity_inputs, sig["entity_inputs"]):
+            progressed = True
+        if self._advance_int_map(self._hwm_inventory, sig["inventory"]):
+            progressed = True
+
+        cur_res = sig["current_research"]
+        if cur_res:
+            if cur_res not in self._hwm_research_started:
+                self._hwm_research_started.add(cur_res)
+                progressed = True
+            cur_prog = float(sig["research_progress"])
+            if cur_prog > self._hwm_research_progress.get(cur_res, 0.0) + 1e-6:
+                self._hwm_research_progress[cur_res] = cur_prog
+                progressed = True
+
+        if int(sig["scenario_level"]) > self._hwm_scenario_level:
+            self._hwm_scenario_level = int(sig["scenario_level"])
+            progressed = True
+        if self._advance_int_map(self._hwm_scenario_delivered, sig["scenario_delivered"]):
+            progressed = True
+        new_ms = set(sig["milestones"]) - self._hwm_milestones
+        if new_ms:
+            self._hwm_milestones.update(new_ms)
+            progressed = True
+
+        if progressed:
+            self.progress_steps += 1
+            self.no_progress_streak = 0
+        else:
+            self.no_progress_streak += 1
+            if self.no_progress_streak > self.max_no_progress_streak:
+                self.max_no_progress_streak = self.no_progress_streak
+
+        compact = {
+            "produced_total": sig["produced_total"],
+            "researched_techs_count": len(self._hwm_techs),
+            "placed_total": sum(sig["placed_counts"].values()),
+            "working_total": sum(sig["working_counts"].values()),
+            "current_research": cur_res,
+            "research_progress": sig["research_progress"],
+            "milestones_count": len(self._hwm_milestones),
+        }
+        return progressed, self.no_progress_streak, compact
+
+
 class AgentRunner:
     """Executes `(ObservationFormatter, Policy, MemoryHarness)` against `FactorioEnv` and records JSON trajectories."""
 
@@ -2415,16 +2675,24 @@ class AgentRunner:
         memory: MemoryHarness | None = None,
         goal: str = "",
         max_steps: int = 100,
+        stall_patience: int | None = None,
         stop_condition: Callable[[dict[str, Any]], bool] | None = None,
+        milestone_extractor: Callable[[Mapping[str, Any]], Sequence[str]] | None = None,
         record_replay_snapshots: bool = True,
     ) -> None:
+        if stall_patience is not None and stall_patience < 0:
+            raise ValueError("stall_patience must be non-negative or None")
         self.env = env
         self.policy = policy
         self.formatter: ObservationFormatter = formatter or getattr(policy, "formatter", None) or CompactJsonFormatter()
         self.memory: MemoryHarness = memory or SlidingWindowMemory()
         self.goal = goal or getattr(getattr(policy, "config", None), "goal", "")
         self.max_steps = max_steps
+        self.stall_patience: int | None = (
+            int(stall_patience) if (stall_patience is not None and int(stall_patience) > 0) else None
+        )
         self.stop_condition = stop_condition
+        self.milestone_extractor = milestone_extractor
         self.record_replay_snapshots = bool(record_replay_snapshots)
 
     def run(
@@ -2464,6 +2732,8 @@ class AgentRunner:
         self.memory.reset(state, goal=self.goal)
         initial_tick = state.get("tick", 0)
         initial_snapshot = compact_state_for_prompt(state)
+        init_ms = self.milestone_extractor(state) if self.milestone_extractor is not None else ()
+        progress_tracker = ProgressTracker(state, initial_milestones=init_ms)
 
         history: list[dict[str, Any]] = []
         termination_reason = "max_steps"
@@ -2548,11 +2818,29 @@ class AgentRunner:
                     ),
                     "reasoning_content": reasoning_txt or "",
                 }
+            step_ms = (
+                self.milestone_extractor(next_state) if self.milestone_extractor is not None else ()
+            )
+            made_progress, no_progress_streak, prog_summary = progress_tracker.update(
+                next_state, milestones=step_ms
+            )
+            record["made_progress"] = made_progress
+            record["no_progress_streak"] = no_progress_streak
+            record["progress_signature"] = prog_summary
+
             history.append(record)
             state = next_state
 
             if self.stop_condition is not None and self.stop_condition(state):
                 termination_reason = "stop_condition_met"
+                break
+
+            if self.stall_patience is not None and no_progress_streak >= self.stall_patience:
+                termination_reason = "stalled"
+                termination_detail = (
+                    f"No deterministic progress for {no_progress_streak} consecutive steps "
+                    f"(stall_patience={self.stall_patience})"
+                )
                 break
 
         end = time.monotonic()
@@ -2590,6 +2878,7 @@ class AgentRunner:
                 ) if hasattr(policy_cfg, k)},
                 "action_interface": getattr(getattr(self.policy, "action_interface", None), "name", None),
                 "max_steps": self.max_steps,
+                "stall_patience": self.stall_patience,
                 "max_entities": getattr(self.formatter, "max_entities", None),
                 "max_plan_notes": getattr(self.memory, "max_plan_notes", None),
             },
@@ -2597,6 +2886,9 @@ class AgentRunner:
             **({"termination_detail": termination_detail} if termination_detail is not None else {}),
             "metrics": {
                 "steps_executed": len(history),
+                "progress_steps": progress_tracker.progress_steps,
+                "no_progress_streak_final": progress_tracker.no_progress_streak,
+                "max_no_progress_streak": progress_tracker.max_no_progress_streak,
                 "actions_succeeded": succeeded_actions,
                 "action_success_rate": round(succeeded_actions / len(history), 4)
                 if history

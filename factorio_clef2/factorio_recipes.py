@@ -119,14 +119,16 @@ ENTITIES: dict[str, dict[str, Any]] = {
     "iron-chest": {"size": (1, 1)},
     "steel-chest": {"size": (1, 1)},
     "transport-belt": {"size": (1, 1), "items_per_s": 15.0},
-    "burner-inserter": {"size": (1, 1), "energy_kw": 94.2},
-    "inserter": {"size": (1, 1), "energy_kw": 13.0},
+    "burner-inserter": {"size": (1, 1), "energy_kw": 94.2, "pickup_reach": 1.0, "drop_reach": 1.2},
+    "inserter": {"size": (1, 1), "energy_kw": 13.0, "pickup_reach": 1.0, "drop_reach": 1.2},
+    "long-handed-inserter": {"size": (1, 1), "energy_kw": 18.0, "pickup_reach": 2.0, "drop_reach": 2.2},
     "assembling-machine-1": {"size": (3, 3), "crafting_speed": 0.5, "energy_kw": 75.0},
     "boiler": {"size": (3, 2), "energy_kw": 1800.0},
     "steam-engine": {"size": (3, 5), "max_output_kw": 900.0},
     "offshore-pump": {"size": (1, 1), "pumping_speed": 1200.0},
     "pipe": {"size": (1, 1)},
     "small-electric-pole": {"size": (1, 1), "supply_radius": 2.5, "wire_reach": 7.5},
+    "medium-electric-pole": {"size": (1, 1), "supply_radius": 3.5, "wire_reach": 9.0},
     "lab": {"size": (3, 3), "energy_kw": 60.0},
 }
 
@@ -528,3 +530,131 @@ def boiler_steam_engine_center(
     if d == "east":
         return (round(bx + 3.5, 2), round(by, 2), "east")
     return (round(bx - 3.5, 2), round(by, 2), "west")
+
+
+def inserter_positions(
+    inserter_x: float,
+    inserter_y: float,
+    direction: Any,
+    *,
+    inserter_name: str = "inserter",
+) -> dict[str, tuple[float, float]]:
+    """Return verified Factorio 2.1 `(pickup, drop)` positions for an inserter.
+
+    In Factorio 2.1 `create_entity`, an inserter's `direction` points toward its PICKUP side
+    (e.g. `direction='east'` picks up from `(+1, 0)` and drops to `(-1.2, 0)`).
+    """
+    d = _normalize_cardinal_direction(direction)
+    ux, uy = DIRECTION_VECTORS[d]
+    spec = ENTITIES.get(inserter_name, {})
+    pick_r = float(spec.get("pickup_reach", 1.0))
+    drop_r = float(spec.get("drop_reach", 1.2))
+    ix, iy = float(inserter_x), float(inserter_y)
+    return {
+        "pickup": (round(ix + ux * pick_r, 2), round(iy + uy * pick_r, 2)),
+        "drop": (round(ix - ux * drop_r, 2), round(iy - uy * drop_r, 2)),
+    }
+
+
+def inserter_direction_for_transfer(
+    src_pos: tuple[float, float] | Mapping[str, float],
+    dst_pos: tuple[float, float] | Mapping[str, float],
+) -> str:
+    """Return the exact Factorio 2.1 inserter `direction` to move items from `src_pos` to `dst_pos`.
+
+    Because Factorio 2.1 `inserter.direction` faces the pickup side, moving west->east uses `'west'`,
+    east->west uses `'east'`, north->south uses `'north'`, and south->north uses `'south'`.
+    """
+    sx = float(src_pos["x"]) if isinstance(src_pos, Mapping) else float(src_pos[0])
+    sy = float(src_pos["y"]) if isinstance(src_pos, Mapping) else float(src_pos[1])
+    dx = float(dst_pos["x"]) if isinstance(dst_pos, Mapping) else float(dst_pos[0])
+    dy = float(dst_pos["y"]) if isinstance(dst_pos, Mapping) else float(dst_pos[1])
+    vx = sx - dx
+    vy = sy - dy
+    if abs(vx) >= abs(vy):
+        return "east" if vx > 0 else "west"
+    return "south" if vy > 0 else "north"
+
+
+def is_entity_in_pole_supply(
+    pole_x: float,
+    pole_y: float,
+    entity_x: float,
+    entity_y: float,
+    *,
+    entity_name: str = "lab",
+    pole_name: str = "small-electric-pole",
+    eps: float = 1e-4,
+) -> bool:
+    """Return True if an electric pole's square supply area overlaps an entity's 2D footprint."""
+    supply_r = float(ENTITIES.get(pole_name, {}).get("supply_radius", 2.5))
+    w, h = ENTITIES.get(entity_name, {}).get("size", (1, 1))
+    half_w, half_h = float(w) / 2.0, float(h) / 2.0
+    px, py = float(pole_x), float(pole_y)
+    ex, ey = float(entity_x), float(entity_y)
+    return (
+        abs(ex - px) <= supply_r + half_w + eps
+        and abs(ey - py) <= supply_r + half_h + eps
+    )
+
+
+def can_poles_connect(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    *,
+    pole_name: str = "small-electric-pole",
+) -> bool:
+    """Return True if two electric poles are within automatic copper wire connection reach."""
+    wire_r = float(ENTITIES.get(pole_name, {}).get("wire_reach", 7.5))
+    return math.hypot(float(bx) - float(ax), float(by) - float(ay)) <= wire_r + 1e-6
+
+
+def red_science_auto_layout(
+    lab_x: float,
+    lab_y: float,
+    *,
+    side: str = "east",
+) -> dict[str, dict[str, Any]]:
+    """Compute a compact, zero-overlap powered red-science automation cell adjacent to a 3x3 lab.
+
+    Places `input_chest -> input_inserter -> assembling-machine-1 (automation-science-pack) ->
+    output_inserter -> lab`, plus one `small-electric-pole` covering both inserters and the assembler
+    while staying within 7.5-tile wire reach of a steam-power pole on the opposite side of the lab.
+    """
+    d = _normalize_cardinal_direction(side)
+    ux, uy = DIRECTION_VECTORS[d]
+    # Perpendicular unit vector for the electric pole (offset 2 tiles alongside assembler)
+    px_off, py_off = (-uy, ux) if (ux != 0) else (1, 0)
+    if d == "east":
+        px_off, py_off = (0, 1)
+    elif d == "west":
+        px_off, py_off = (0, 1)
+    elif d == "south":
+        px_off, py_off = (1, 0)
+    elif d == "north":
+        px_off, py_off = (1, 0)
+
+    lx, ly = float(lab_x), float(lab_y)
+    out_ins_x, out_ins_y = round(lx + ux * 2.0, 2), round(ly + uy * 2.0, 2)
+    asm_x, asm_y = round(lx + ux * 4.0, 2), round(ly + uy * 4.0, 2)
+    in_ins_x, in_ins_y = round(lx + ux * 6.0, 2), round(ly + uy * 6.0, 2)
+    chest_x, chest_y = round(lx + ux * 7.0, 2), round(ly + uy * 7.0, 2)
+    pole_x, pole_y = round(asm_x + px_off * 2.0, 2), round(asm_y + py_off * 2.0, 2)
+
+    # Inserters pick from `side` (further from lab) and drop toward `lab` -> direction == `d`.
+    ins_dir = inserter_direction_for_transfer((asm_x, asm_y), (lx, ly))
+    return {
+        "lab": {"x": round(lx, 2), "y": round(ly, 2), "direction": "north"},
+        "output_inserter": {"x": out_ins_x, "y": out_ins_y, "direction": ins_dir, "item": "inserter"},
+        "assembling-machine-1": {
+            "x": asm_x,
+            "y": asm_y,
+            "direction": "north",
+            "recipe": "automation-science-pack",
+        },
+        "input_inserter": {"x": in_ins_x, "y": in_ins_y, "direction": ins_dir, "item": "inserter"},
+        "input_chest": {"x": chest_x, "y": chest_y, "direction": "north", "item": "wooden-chest"},
+        "small-electric-pole": {"x": pole_x, "y": pole_y, "direction": "north"},
+    }

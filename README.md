@@ -31,7 +31,7 @@ flowchart LR
 
 ---
 
-## 到達マイルストーン（Tier 1〜Tier 5・実機 `seed=12345`）
+## 到達マイルストーン（Tier 1〜Tier 6・実機 `seed=12345`）
 
 無チートキャラクター・固定シード・AI 自作ワークスペース（ハーネス自動座標収集なし）での検証結果サマリーです。
 
@@ -40,18 +40,21 @@ flowchart LR
 | **Tier 1** | `freeplay_smelt` | 炉を建設し鉄板を製錬 | **PASS**（20 st / 30,460 out） | **PASS**（13 st / **25 out** / 0.0% err） | 未知シード `99999` では S1 のみ **11 st / 0 out / 22.1s** で完走 |
 | **Tier 2** | `freeplay_drill_strict` | 鉄鉱床上に採掘機を設置・燃料投入・稼働 | **PASS**（27 st / 38,551 out / 0.0% err） | **PASS**（29 st / **18,470 out** / 0.0% err） | 全バリアント 100% PASS・AI 自身が `coords.json` で遠方帰還 |
 | **Tier 3** | `freeplay_auto_smelt_chain` | 採掘機→隣接炉へ直接搬入する自動製錬チェーン | **PASS**（49 st / 112,679 out / 6.1% err） | **PASS**（**33 st / 30,783 out / 0.0% err**） | Hybrid が単独思考比で **出力 tok -72.7%・実時間 -67.8%・エラー 0%** |
-| **Tier 4** | `freeplay_red_science` | 採掘機＋2大トリガー技術解放＋赤サイエンスパック | 13 ms 到達（鉄板 50・銅板 10・**0.0% err**） | 10 ms 到達（出力 tok -26.4%・実時間 -22.4%） | Factorio 2.1 の 2 大トリガー技術（`steam-power`・`electronics`）を計画解放 |
-| **Tier 5** | `freeplay_steam_lab` | 蒸気発電設備一式＋研究所稼働 | 両技術解放＋**蒸気発電 4 機器全クラフト**（**0.0% err**） | 12 ms・両技術解放（出力 tok -33.7%・実時間 -28.9%） | `offshore-pump`・`boiler`・`steam-engine`・`small-electric-pole` 全クラフト到達 |
+| **Tier 4** | `freeplay_red_science` | 採掘機稼働＋3段階トリガー技術解放＋`lab`＋赤サイエンスパック×2 | **PASS**（**32 st / 17 ms / 66,866 out / 3.1% err**） | **PASS**（**55 st / 16 ms / 84,906 out / 5.5% err**） | **両系統 100% PASS**・`mining_target_obstructed` **0 件完治**・全 3 トリガー技術解放 |
+| **Tier 5** | `freeplay_steam_lab` | 蒸気発電設備一式＋研究所通電＋`automation` 研究進行 | 21 ms 到達（全 3 技術解放・発電/研究所設置・赤パック×8投入・研究開始） | 20 ms 到達（`offshore-pump` 稼働・研究開始・出力 tok **-29.5%**・実時間 **-26.6%**） | 全設備クラフト・設置・赤パック投入・研究開始まで到達（水辺流体接続が次課題） |
+| **Tier 6** | `freeplay_red_science_auto` | 蒸気発電＋通電 `assembling-machine-1`（赤パック自動生産）＋インサータ供給＋研究進行 | ハーネス・幾何計算・終了判定・テスト完備（実機計測はリモート GPU 障害により保留） | ハーネス・幾何計算・終了判定・テスト完備（実機計測はリモート GPU 障害により保留） | `red_science_auto_layout`・`inserter_direction_for_transfer`・無進捗 Stall 早期終了を導入 |
 
 ---
 
 ## 2D リプレイのサンプル
 
-[`examples/replays/`](examples/replays/) に、ブラウザで直接開ける軽量な単一 HTML5 Canvas リプレイ（外部 CDN 不使用）を同梱しています。
+[`examples/replays/`](examples/replays/) に、ブラウザで直接開ける軽量な単一 HTML5 Canvas リプレイ（各 500 KiB 以下・外部 CDN 不使用）を同梱しています。
 
 - [`tier1_freeplay_smelt_seed99999_hybrid_v3.html`](examples/replays/tier1_freeplay_smelt_seed99999_hybrid_v3.html) — Tier 1 未知シード `99999`（Hybrid v3 PASS・11 steps・0 output tok）
 - [`tier2_freeplay_drill_strict_seed12345_hybrid_v3.html`](examples/replays/tier2_freeplay_drill_strict_seed12345_hybrid_v3.html) — Tier 2 採掘機稼働（Hybrid v3 PASS・29 steps・エラー 0%）
 - [`tier3_freeplay_auto_smelt_chain_seed12345_hybrid_v3.html`](examples/replays/tier3_freeplay_auto_smelt_chain_seed12345_hybrid_v3.html) — Tier 3 採掘機→炉 自動製錬チェーン（Hybrid v3 PASS・33 steps・エラー 0%）
+- [`tier4_freeplay_red_science_seed12345_qwen4.html`](examples/replays/tier4_freeplay_red_science_seed12345_qwen4.html) — Tier 4 赤サイエンスパック（Qwen4 単独 PASS・32 steps・全 3 トリガー技術解放）
+- [`tier4_freeplay_red_science_seed12345_hybrid_v3.html`](examples/replays/tier4_freeplay_red_science_seed12345_hybrid_v3.html) — Tier 4 赤サイエンスパック（Hybrid v3 PASS・55 steps・`mining_target_obstructed` 0 件）
 
 ---
 
@@ -88,7 +91,7 @@ pip install -e ".[dev]"
 # ユニットテストのみ（Factorio バイナリ不要・CPU のみ）
 pytest -q
 
-# Factorio 2.1 Headless 実機 E2E を含む全 70 テスト実行
+# Factorio 2.1 Headless 実機 E2E を含む全 76 テスト実行
 FACTORIO_BIN=/path/to/factorio/bin/x64/factorio pytest -q
 ```
 

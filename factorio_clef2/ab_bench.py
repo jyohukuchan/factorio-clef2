@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .env import FactorioEnv, FactorioEnvConfig
-from .factorio_recipes import is_drill_feeding_furnace
+from .factorio_recipes import inserter_positions, is_drill_feeding_furnace, is_point_in_entity
 from .mock_server import MockSystemOneServer
 from .runner import (
     AgentRunner,
@@ -38,6 +38,20 @@ from .runner import (
 from .workspace import AIWorkspaceMemory
 
 
+TASK_DEFAULT_MAX_STEPS: dict[str, int] = {
+    "freeplay_smelt": 25,
+    "freeplay_automate": 30,
+    "freeplay_drill_strict": 45,
+    "freeplay_auto_smelt_chain": 60,
+    "freeplay_red_science": 140,
+    "freeplay_steam_lab": 160,
+    "freeplay_red_science_auto": 220,
+    "base_supply": 30,
+}
+
+DEFAULT_STALL_PATIENCE: int = 25
+
+
 @dataclass(frozen=True)
 class BenchmarkTaskSpec:
     name: str
@@ -49,6 +63,7 @@ class BenchmarkTaskSpec:
     game_speed: float
     max_steps: int
     stop_condition: Callable[[dict[str, Any]], bool]
+    stall_patience: int | None = DEFAULT_STALL_PATIENCE
 
 
 @dataclass(frozen=True)
@@ -230,16 +245,212 @@ def is_steam_lab_complete(state: Mapping[str, Any]) -> bool:
     return bool(lab_working and lab_has_pack)
 
 
+_INSERTER_ENTITY_NAMES: frozenset[str] = frozenset(
+    {"inserter", "burner-inserter", "long-handed-inserter", "fast-inserter", "bulk-inserter"}
+)
+_POST_AUTOMATION_RED_TECHS: tuple[str, ...] = (
+    "logistics",
+    "electric-mining-drill",
+    "gun-turret",
+    "lamp",
+    "radar",
+    "steel-processing",
+)
+
+
+def _inserter_connects_to_entity(
+    inserter: Mapping[str, Any],
+    target: Mapping[str, Any],
+) -> tuple[bool, bool]:
+    """Return `(feeds_target, pulls_from_target)` for an inserter relative to `target`."""
+    t_un = target.get("unit_number")
+    feeds = t_un is not None and inserter.get("drop_target_unit_number") == t_un
+    pulls = t_un is not None and inserter.get("pickup_target_unit_number") == t_un
+    if feeds or pulls:
+        return feeds, pulls
+
+    ipos = inserter.get("position")
+    tpos = target.get("position")
+    if not isinstance(ipos, Mapping) or not isinstance(tpos, Mapping):
+        return False, False
+    if "x" not in ipos or "y" not in ipos or "x" not in tpos or "y" not in tpos:
+        return False, False
+
+    tname = str(target.get("name") or "assembling-machine-1")
+    tx, ty = float(tpos["x"]), float(tpos["y"])
+
+    dp = inserter.get("drop_position")
+    pp = inserter.get("pickup_position")
+    if isinstance(dp, Mapping) and "x" in dp and "y" in dp:
+        feeds = is_point_in_entity(float(dp["x"]), float(dp["y"]), tx, ty, entity_name=tname)
+    if isinstance(pp, Mapping) and "x" in pp and "y" in pp:
+        pulls = is_point_in_entity(float(pp["x"]), float(pp["y"]), tx, ty, entity_name=tname)
+    if feeds or pulls:
+        return feeds, pulls
+
+    raw_dir = inserter.get("direction") or inserter.get("direction_id")
+    if raw_dir is not None:
+        try:
+            pts = inserter_positions(
+                float(ipos["x"]),
+                float(ipos["y"]),
+                raw_dir,
+                inserter_name=str(inserter.get("name") or "inserter"),
+            )
+            feeds = is_point_in_entity(pts["drop"][0], pts["drop"][1], tx, ty, entity_name=tname)
+            pulls = is_point_in_entity(pts["pickup"][0], pts["pickup"][1], tx, ty, entity_name=tname)
+        except ValueError:
+            pass
+    return feeds, pulls
+
+
+def is_red_science_auto_complete(state: Mapping[str, Any]) -> bool:
+    """Strict Tier 6 completion check: steam power + powered red-science assembler + inserter feed + powered lab research."""
+    for ent_name in ("offshore-pump", "steam-engine", "small-electric-pole", "lab", "assembling-machine-1"):
+        if not _has_force_entity(state, ent_name):
+            return False
+    if not _has_force_entity(state, "boiler", require_fueled=True):
+        return False
+    if not any(_has_force_entity(state, ins_name) for ins_name in _INSERTER_ENTITY_NAMES):
+        return False
+
+    nearby = [e for e in (state.get("nearby_entities") or []) if isinstance(e, Mapping)]
+    engines = [e for e in nearby if e.get("name") == "steam-engine"]
+    labs = [e for e in nearby if e.get("name") == "lab"]
+    assemblers = [e for e in nearby if e.get("name") == "assembling-machine-1"]
+    inserters = [
+        e
+        for e in nearby
+        if e.get("type") == "inserter" or str(e.get("name") or "") in _INSERTER_ENTITY_NAMES
+    ]
+
+    engine_nets = {
+        e.get("electric_network_id")
+        for e in engines
+        if e.get("electric_network_id") is not None
+    }
+
+    # Verify powered lab connected to steam-engine network
+    if engines and labs:
+        lab_nets = {
+            e.get("electric_network_id")
+            for e in labs
+            if e.get("electric_network_id") is not None
+        }
+        if engine_nets and lab_nets and not (engine_nets & lab_nets):
+            return False
+    if labs and all(str(e.get("status") or "") == "no_power" for e in labs):
+        return False
+
+    # Verify at least one powered assembling-machine-1 configured for automation-science-pack
+    red_assemblers = [
+        a
+        for a in assemblers
+        if a.get("recipe") == "automation-science-pack"
+        and str(a.get("status") or "") != "no_power"
+        and (
+            not engine_nets
+            or a.get("electric_network_id") is None
+            or a.get("electric_network_id") in engine_nets
+        )
+    ]
+    if not red_assemblers:
+        return False
+
+    # Verify automated inserter feed connected to a powered red-science assembler
+    connected_red_assemblers: list[Mapping[str, Any]] = []
+    for asm in red_assemblers:
+        asm_connected = False
+        for ins in inserters:
+            # Electric inserters must be powered on the steam network; burner inserters must be fueled/working
+            ins_name = str(ins.get("name") or "")
+            if ins_name == "burner-inserter":
+                if not _entity_has_fuel_or_working(ins):
+                    continue
+            else:
+                if str(ins.get("status") or "") == "no_power":
+                    continue
+                if (
+                    engine_nets
+                    and ins.get("electric_network_id") is not None
+                    and ins.get("electric_network_id") not in engine_nets
+                ):
+                    continue
+            feeds_asm, pulls_asm = _inserter_connects_to_entity(ins, asm)
+            if feeds_asm or pulls_asm:
+                asm_connected = True
+                break
+        if asm_connected:
+            connected_red_assemblers.append(asm)
+
+    if not connected_red_assemblers:
+        return False
+
+    # Verify operational evidence on a connected red-science assembler
+    asm_operational = False
+    for asm in connected_red_assemblers:
+        invs = asm.get("inventories") or {}
+        asm_in = invs.get("input") or {}
+        asm_out = invs.get("output") or {}
+        if (
+            str(asm.get("status") or "") == "working"
+            or int(asm_out.get("automation-science-pack", 0)) >= 1
+            or (int(asm_in.get("copper-plate", 0)) >= 1 and int(asm_in.get("iron-gear-wheel", 0)) >= 1)
+        ):
+            asm_operational = True
+            break
+        # Also accept when an output inserter directly feeds a working/stocked lab
+        for ins in inserters:
+            _, pulls_asm = _inserter_connects_to_entity(ins, asm)
+            if pulls_asm and any(_inserter_connects_to_entity(ins, lb)[0] for lb in labs):
+                if any(
+                    str(lb.get("status") or "") == "working"
+                    or int((((lb.get("inventories") or {}).get("input") or {}).get("automation-science-pack", 0))) >= 1
+                    for lb in labs
+                ):
+                    asm_operational = True
+                    break
+        if asm_operational:
+            break
+
+    if not asm_operational:
+        return False
+
+    # Verify powered lab research progress / completion on a red-science technology
+    research = state.get("research") or {}
+    cur_res = research.get("current")
+    res_prog = float(research.get("progress") or 0.0)
+    post_auto_done = any(_tech_is_researched(state, t) for t in _POST_AUTOMATION_RED_TECHS)
+    if post_auto_done:
+        return True
+    if not cur_res:
+        return False
+    if res_prog > 0.0:
+        return True
+
+    lab_working = any(str(e.get("status") or "") == "working" for e in labs) or (
+        int(((state.get("force_entity_summary") or {}).get("lab") or {}).get("working", 0)) >= 1
+    )
+    lab_has_pack = any(
+        int((((e.get("inventories") or {}).get("input") or {}).get("automation-science-pack", 0))) >= 1
+        for e in labs
+    )
+    return bool(lab_working and lab_has_pack)
+
+
 def build_task_spec(
     task_name: str,
     *,
     seed: int = 12345,
-    max_steps: int = 30,
+    max_steps: int | None = None,
+    stall_patience: int | None = DEFAULT_STALL_PATIENCE,
     game_speed: float = 4.0,
     target_plates: int = 1,
     target_level: int = 2,
 ) -> BenchmarkTaskSpec:
     """Create a canonical Factorio benchmark task preset."""
+    eff_max_steps = int(max_steps) if max_steps is not None else TASK_DEFAULT_MAX_STEPS.get(task_name, 30)
+    eff_stall = int(stall_patience) if (stall_patience is not None and int(stall_patience) > 0) else None
     if task_name == "freeplay_smelt":
         return BenchmarkTaskSpec(
             name="freeplay_smelt",
@@ -249,7 +460,8 @@ def build_task_spec(
             seed=seed,
             starting_items="none",
             game_speed=game_speed,
-            max_steps=max_steps,
+            max_steps=eff_max_steps,
+            stall_patience=eff_stall,
             stop_condition=lambda s: (
                 int((s.get("agent") or {}).get("inventory", {}).get("iron-plate", 0)) >= target_plates
             ),
@@ -263,7 +475,8 @@ def build_task_spec(
             seed=seed,
             starting_items="none",
             game_speed=game_speed,
-            max_steps=max_steps,
+            max_steps=eff_max_steps,
+            stall_patience=eff_stall,
             stop_condition=lambda s: (
                 any(
                     e.get("name") == "burner-mining-drill"
@@ -287,7 +500,8 @@ def build_task_spec(
             seed=seed,
             starting_items="none",
             game_speed=game_speed,
-            max_steps=max_steps,
+            max_steps=eff_max_steps,
+            stall_patience=eff_stall,
             stop_condition=lambda s: any(
                 e.get("name") == "burner-mining-drill"
                 for e in (s.get("nearby_entities") or [])
@@ -310,7 +524,8 @@ def build_task_spec(
             seed=seed,
             starting_items="none",
             game_speed=game_speed,
-            max_steps=max_steps,
+            max_steps=eff_max_steps,
+            stall_patience=eff_stall,
             stop_condition=lambda s, mp=min_plates: is_auto_smelt_chain_complete(s, min_iron_plates=mp),
         )
     if task_name == "freeplay_red_science":
@@ -327,7 +542,8 @@ def build_task_spec(
             seed=seed,
             starting_items="none",
             game_speed=game_speed,
-            max_steps=max_steps,
+            max_steps=eff_max_steps,
+            stall_patience=eff_stall,
             stop_condition=lambda s: is_red_science_complete(s, min_packs=2),
         )
     if task_name == "freeplay_steam_lab":
@@ -346,8 +562,31 @@ def build_task_spec(
             seed=seed,
             starting_items="none",
             game_speed=game_speed,
-            max_steps=max_steps,
+            max_steps=eff_max_steps,
+            stall_patience=eff_stall,
             stop_condition=is_steam_lab_complete,
+        )
+    if task_name == "freeplay_red_science_auto":
+        return BenchmarkTaskSpec(
+            name="freeplay_red_science_auto",
+            goal=(
+                "Build a non-cheating Factorio 2.1 automated red-science production line + powered research: "
+                "(1) establish steam power (offshore-pump -> fueled boiler -> steam-engine -> small-electric-pole -> lab) "
+                "and complete 'automation' research (10 automation-science-pack) to unlock assembling-machine-1; "
+                "(2) craft & place a powered assembling-machine-1 with recipe 'automation-science-pack' and automated "
+                "inserter feed (e.g. chest -> inserter -> assembling-machine-1 -> inserter -> lab, using "
+                "red_science_auto_layout in run_python); "
+                "(3) supply ingredients so the assembler operates and feeds the powered lab while a red-science "
+                "technology (e.g. logistics or electric-mining-drill) actively progresses."
+            ),
+            mode="freeplay",
+            scenario="base/freeplay",
+            seed=seed,
+            starting_items="none",
+            game_speed=game_speed,
+            max_steps=eff_max_steps,
+            stall_patience=eff_stall,
+            stop_condition=is_red_science_auto_complete,
         )
     if task_name == "base_supply":
         if target_level <= 2:
@@ -365,7 +604,8 @@ def build_task_spec(
             seed=seed,
             starting_items="scenario",
             game_speed=game_speed,
-            max_steps=max_steps,
+            max_steps=eff_max_steps,
+            stall_patience=eff_stall,
             stop_condition=stop_fn,
         )
     raise ValueError(f"Unknown task preset: {task_name!r}")
@@ -554,13 +794,13 @@ def extract_task_milestones(task_name: str, trajectory: Mapping[str, Any]) -> li
             milestones.append("gathered_stone")
         if produced.get("iron-ore", 0) >= 1:
             milestones.append("gathered_iron_ore")
-        if task_name in ("freeplay_red_science", "freeplay_steam_lab") and (
+        if task_name in ("freeplay_red_science", "freeplay_steam_lab", "freeplay_red_science_auto") and (
             produced.get("copper-ore", 0) >= 1 or final_inv.get("copper-ore", 0) >= 1
         ):
             milestones.append("gathered_copper_ore")
         if produced.get("coal", 0) >= 1:
             milestones.append("gathered_coal")
-        if task_name == "freeplay_steam_lab" and (
+        if task_name in ("freeplay_steam_lab", "freeplay_red_science_auto") and (
             produced.get("wood", 0) >= 1 or final_inv.get("wood", 0) >= 1
         ):
             milestones.append("gathered_wood")
@@ -570,7 +810,7 @@ def extract_task_milestones(task_name: str, trajectory: Mapping[str, Any]) -> li
             milestones.append("placed_stone_furnace")
         if produced.get("iron-plate", 0) >= 1 or final_inv.get("iron-plate", 0) >= 1:
             milestones.append("smelted_iron_plate")
-        if task_name in ("freeplay_red_science", "freeplay_steam_lab") and (
+        if task_name in ("freeplay_red_science", "freeplay_steam_lab", "freeplay_red_science_auto") and (
             produced.get("copper-plate", 0) >= 1 or final_inv.get("copper-plate", 0) >= 1
         ):
             milestones.append("smelted_copper_plate")
@@ -593,7 +833,7 @@ def extract_task_milestones(task_name: str, trajectory: Mapping[str, Any]) -> li
             ):
                 milestones.append("auto_smelt_chain_active")
 
-        if task_name in ("freeplay_red_science", "freeplay_steam_lab"):
+        if task_name in ("freeplay_red_science", "freeplay_steam_lab", "freeplay_red_science_auto"):
             fueled_drill = any(
                 isinstance(e, Mapping)
                 and e.get("name") == "burner-mining-drill"
@@ -634,7 +874,7 @@ def extract_task_milestones(task_name: str, trajectory: Mapping[str, Any]) -> li
             if task_name == "freeplay_red_science" and red_packs >= 2:
                 milestones.append("crafted_red_science_2")
 
-        if task_name == "freeplay_steam_lab":
+        if task_name in ("freeplay_steam_lab", "freeplay_red_science_auto"):
             if "offshore-pump" in placed_items or _has_force_entity(final_state, "offshore-pump"):
                 milestones.append("placed_offshore_pump")
             if "boiler" in placed_items or _has_force_entity(final_state, "boiler"):
@@ -670,6 +910,36 @@ def extract_task_milestones(task_name: str, trajectory: Mapping[str, Any]) -> li
                 milestones.append("started_automation_research")
             if float(final_res.get("progress") or 0.0) > 0.0 or _tech_is_researched(final_state, "automation"):
                 milestones.append("research_progress_positive")
+
+        if task_name == "freeplay_red_science_auto":
+            if _tech_is_researched(final_state, "automation") or any(
+                _tech_is_researched(st, "automation") for st in all_snaps
+            ):
+                milestones.append("researched_automation")
+            if (
+                produced.get("assembling-machine-1", 0) >= 1
+                or final_inv.get("assembling-machine-1", 0) >= 1
+                or "assembling-machine-1" in placed_items
+            ):
+                milestones.append("crafted_assembling_machine_1")
+            if "assembling-machine-1" in placed_items or _has_force_entity(final_state, "assembling-machine-1"):
+                milestones.append("placed_assembling_machine_1")
+            if any(
+                (s.get("action") or {}).get("cmd") == "set_recipe"
+                and (s.get("action") or {}).get("recipe") == "automation-science-pack"
+                and (s.get("action_result") or {}).get("ok") is True
+                for s in steps
+            ) or any(
+                isinstance(e, Mapping)
+                and e.get("name") == "assembling-machine-1"
+                and e.get("recipe") == "automation-science-pack"
+                for e in entities
+            ):
+                milestones.append("set_assembler_red_science")
+            if any(ins in placed_items or _has_force_entity(final_state, ins) for ins in _INSERTER_ENTITY_NAMES):
+                milestones.append("placed_inserter")
+            if is_red_science_auto_complete(final_state):
+                milestones.append("automated_red_science_line_active")
 
     return milestones
 
@@ -831,6 +1101,7 @@ def run_ab_benchmark(
                 memory=memory,
                 goal=task.goal,
                 max_steps=task.max_steps,
+                stall_patience=task.stall_patience,
                 stop_condition=task.stop_condition,
             )
             traj = runner.run(reset=True, save_trajectory_path=save_path)
@@ -847,6 +1118,7 @@ def run_ab_benchmark(
             "seed": task.seed,
             "goal": task.goal,
             "max_steps": task.max_steps,
+            "stall_patience": task.stall_patience,
             "game_speed": task.game_speed,
         },
         "results": rows,
@@ -884,13 +1156,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "freeplay_auto_smelt_chain",
             "freeplay_red_science",
             "freeplay_steam_lab",
+            "freeplay_red_science_auto",
             "base_supply",
         ),
         default="freeplay_smelt",
         help="Benchmark task preset.",
     )
     parser.add_argument("--seed", type=int, default=12345, help="Fixed map generation seed.")
-    parser.add_argument("--max-steps", type=int, default=25, help="Maximum agent steps per episode.")
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Maximum agent steps per episode (defaults per task preset: Tier 4=140, Tier 5=160, Tier 6=220).",
+    )
+    parser.add_argument(
+        "--stall-patience",
+        type=int,
+        default=DEFAULT_STALL_PATIENCE,
+        help="Early-stop with termination_reason='stalled' after N consecutive zero-progress steps (0 disables).",
+    )
     parser.add_argument("--game-speed", type=float, default=4.0, help="Headless Factorio game_speed.")
     parser.add_argument("--target-plates", type=int, default=1, help="Target iron-plate count for freeplay_smelt.")
     parser.add_argument("--target-level", type=int, default=2, help="Target supply level for base_supply (2=L1 complete, 3=L2 complete).")
@@ -986,7 +1270,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out-json", default=None, help="Output path for JSON benchmark report.")
     parser.add_argument("--out-md", default=None, help="Output path for Markdown comparison table.")
     parser.add_argument("--save-trajectories-dir", default=None, help="Directory to save per-variant trajectories.")
-    return parser.parse_args(argv)
+    ns = parser.parse_args(argv)
+    if ns.max_steps is None:
+        ns.max_steps = TASK_DEFAULT_MAX_STEPS.get(ns.task, 25)
+    return ns
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -995,6 +1282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.task,
         seed=args.seed,
         max_steps=args.max_steps,
+        stall_patience=args.stall_patience,
         game_speed=args.game_speed,
         target_plates=args.target_plates,
         target_level=args.target_level,
