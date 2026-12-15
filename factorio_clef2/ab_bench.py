@@ -88,6 +88,8 @@ class ABVariantSpec:
     confidence_threshold: float = 0.60
     confidence_margin_threshold: float = 0.0
     stuck_threshold: float = 0.70
+    enable_need_system2: bool = False
+    need_system2_threshold: float = 0.50
     max_candidates: int = 16
     temperature: float = 0.0
     max_tokens: int = 256
@@ -103,6 +105,168 @@ class ABVariantSpec:
     use_ai_coords: bool = False
     timeout: float = 60.0
     policy_factory: Callable[[], Policy] | None = None
+
+
+_HYBRID_V3_COMMON_PRESET: dict[str, Any] = {
+    "policy_type": "clef2_hybrid",
+    "formatter_type": "compact_json",
+    "memory_type": "ai_workspace",
+    "stuck_threshold": 0.70,
+    "max_candidates": 24,
+    "temperature": 0.0,
+    "max_tokens": 2048,
+    "enable_thinking": True,
+    "presence_penalty": 0.5,
+    "reasoning_close_mode": "soft",
+    "reserve_answer_tokens": True,
+    "answer_reserve_tokens": 256,
+    "post_thinking": {"presence_penalty": 0.0, "temperature": 0.0},
+    "candidate_constrained": True,
+    "enable_workspace_tools": True,
+    "max_tool_turns": 3,
+    "use_ai_coords": True,
+}
+
+VARIANT_PRESETS: dict[str, dict[str, Any]] = {
+    "hybrid_v3_think_soft": {
+        **_HYBRID_V3_COMMON_PRESET,
+        "confidence_threshold": 0.55,
+        "confidence_margin_threshold": 0.15,
+        "enable_need_system2": False,
+        "need_system2_threshold": 0.50,
+    },
+    "hybrid_v3_no_margin_conf04": {
+        **_HYBRID_V3_COMMON_PRESET,
+        "confidence_threshold": 0.40,
+        "confidence_margin_threshold": 0.0,
+        "enable_need_system2": False,
+        "need_system2_threshold": 0.50,
+    },
+    "hybrid_v3_need_system2_only": {
+        **_HYBRID_V3_COMMON_PRESET,
+        "confidence_threshold": 0.0,
+        "confidence_margin_threshold": 0.0,
+        "enable_need_system2": True,
+        "need_system2_threshold": 0.50,
+    },
+    "qwen4_workspace_think_soft": {
+        "policy_type": "openai_chat",
+        "formatter_type": "diff_and_grid",
+        "memory_type": "ai_workspace",
+        "max_candidates": 24,
+        "temperature": 0.0,
+        "max_tokens": 2048,
+        "enable_thinking": True,
+        "presence_penalty": 0.5,
+        "reasoning_close_mode": "soft",
+        "reserve_answer_tokens": True,
+        "answer_reserve_tokens": 256,
+        "post_thinking": {"presence_penalty": 0.0, "temperature": 0.0},
+        "candidate_constrained": True,
+        "enable_workspace_tools": True,
+        "max_tool_turns": 3,
+        "use_ai_coords": True,
+    },
+    "clef2_s1_only": {
+        "policy_type": "clef2_system1",
+        "formatter_type": "compact_json",
+        "memory_type": "ai_workspace",
+        "max_candidates": 24,
+        "use_ai_coords": True,
+    },
+}
+
+HYBRID_ESCALATION_ABLATION_VARIANTS: tuple[str, ...] = (
+    "hybrid_v3_think_soft",
+    "hybrid_v3_no_margin_conf04",
+    "hybrid_v3_need_system2_only",
+)
+
+CAMPAIGN_VARIANT_ALIASES: dict[str, tuple[str, ...]] = {
+    "hybrid_escalation_ablation": HYBRID_ESCALATION_ABLATION_VARIANTS,
+}
+
+
+def expand_variant_preset_names(names: Sequence[str]) -> list[str]:
+    """Expand preset names and campaign aliases (e.g. `hybrid_escalation_ablation`)."""
+    expanded: list[str] = []
+    for raw in names:
+        token = raw.strip()
+        if not token:
+            continue
+        if token in CAMPAIGN_VARIANT_ALIASES:
+            expanded.extend(CAMPAIGN_VARIANT_ALIASES[token])
+        elif token in VARIANT_PRESETS:
+            expanded.append(token)
+        else:
+            known = sorted(set(VARIANT_PRESETS.keys()) | set(CAMPAIGN_VARIANT_ALIASES.keys()))
+            raise ValueError(f"Unknown variant preset {token!r}. Supported: {known}")
+    return expanded
+
+
+def build_variant_preset(
+    preset_name: str,
+    *,
+    base_url: str = "http://127.0.0.1:8000",
+    model: str = "Qwen/Qwen4-35B-A3B",
+    systemone_base_url: str | None = None,
+    systemone_model: str | None = "Cloudflare/clef-2",
+    api_key: str = "EMPTY",
+    timeout: float = 60.0,
+    max_tokens: int | None = None,
+    need_system2_threshold: float | None = None,
+    label: str | None = None,
+) -> ABVariantSpec:
+    """Instantiate a canonical `ABVariantSpec` from `VARIANT_PRESETS`."""
+    if preset_name not in VARIANT_PRESETS:
+        raise ValueError(
+            f"Unknown variant preset {preset_name!r}. Supported: {sorted(VARIANT_PRESETS.keys())}"
+        )
+    params = dict(VARIANT_PRESETS[preset_name])
+    if params.get("post_thinking") is not None:
+        params["post_thinking"] = dict(params["post_thinking"])
+    if max_tokens is not None:
+        params["max_tokens"] = int(max_tokens)
+    if need_system2_threshold is not None:
+        params["need_system2_threshold"] = float(need_system2_threshold)
+    return ABVariantSpec(
+        label=label or preset_name,
+        base_url=base_url,
+        model=model,
+        systemone_base_url=systemone_base_url,
+        systemone_model=systemone_model,
+        api_key=api_key,
+        timeout=timeout,
+        **params,
+    )
+
+
+def build_hybrid_escalation_ablation_variants(
+    *,
+    base_url: str = "http://127.0.0.1:8000",
+    model: str = "Qwen/Qwen4-35B-A3B",
+    systemone_base_url: str | None = None,
+    systemone_model: str | None = "Cloudflare/clef-2",
+    api_key: str = "EMPTY",
+    timeout: float = 60.0,
+    max_tokens: int | None = None,
+    need_system2_threshold: float | None = None,
+) -> list[ABVariantSpec]:
+    """Build the 3-variant escalation ablation comparison set."""
+    return [
+        build_variant_preset(
+            name,
+            base_url=base_url,
+            model=model,
+            systemone_base_url=systemone_base_url,
+            systemone_model=systemone_model,
+            api_key=api_key,
+            timeout=timeout,
+            max_tokens=max_tokens,
+            need_system2_threshold=need_system2_threshold,
+        )
+        for name in HYBRID_ESCALATION_ABLATION_VARIANTS
+    ]
 
 
 def _entity_has_fuel_or_working(entity: Mapping[str, Any]) -> bool:
@@ -1000,6 +1164,8 @@ def build_policy(
         confidence_threshold=variant.confidence_threshold,
         confidence_margin_threshold=variant.confidence_margin_threshold,
         stuck_threshold=variant.stuck_threshold,
+        enable_need_system2=variant.enable_need_system2,
+        need_system2_threshold=variant.need_system2_threshold,
         max_candidates=variant.max_candidates,
         strict_systemone_response=variant.policy_type in {"clef2_system1", "clef2_hybrid"},
         temperature=variant.temperature,
@@ -1310,11 +1476,62 @@ def summarize_trajectory(
         err_rate = round(1.0 - succ / steps, 4)
 
     escalation_reasons: dict[str, int] = {}
+    escalation_reason_breakdown: dict[str, int] = {
+        "low_confidence": 0,
+        "low_margin": 0,
+        "need_system2": 0,
+        "stuck_or_looping": 0,
+    }
+    hybrid_steps: list[bool] = []  # True if escalated to system2_fallback, False if system1 accept
     for st in trajectory.get("steps") or []:
         dm = st.get("decision_meta") or {}
-        if dm.get("decision_source") == "system2_fallback":
+        dsrc = dm.get("decision_source")
+        if dsrc in {"system1", "system1_legacy"}:
+            hybrid_steps.append(False)
+        elif dsrc == "system2_fallback":
+            hybrid_steps.append(True)
             reason = str(dm.get("fallback_reason") or "fallback")
             escalation_reasons[reason] = escalation_reasons.get(reason, 0) + 1
+            tokens = reason.split("_and_")
+            for tok in tokens:
+                if tok == "low_confidence":
+                    escalation_reason_breakdown["low_confidence"] += 1
+                elif tok == "low_margin":
+                    escalation_reason_breakdown["low_margin"] += 1
+                elif tok == "need_system2":
+                    escalation_reason_breakdown["need_system2"] += 1
+                elif tok in {"stuck", "stuck_or_looping"}:
+                    escalation_reason_breakdown["stuck_or_looping"] += 1
+
+    s1_accepts = int(m.get("system1_accepts", 0))
+    s2_fallbacks = int(m.get("system2_fallbacks", 0))
+    if s1_accepts == 0 and s2_fallbacks == 0 and hybrid_steps:
+        s2_fallbacks = sum(1 for x in hybrid_steps if x)
+        s1_accepts = len(hybrid_steps) - s2_fallbacks
+    s1_s2_total = s1_accepts + s2_fallbacks
+    s1_accept_rate = round(s1_accepts / s1_s2_total, 4) if s1_s2_total > 0 else None
+    s2_escalation_rate = round(s2_fallbacks / s1_s2_total, 4) if s1_s2_total > 0 else None
+
+    n_hyb = len(hybrid_steps)
+    if n_hyb >= 2:
+        mid = n_hyb // 2
+        first_slice = hybrid_steps[:mid]
+        second_slice = hybrid_steps[mid:]
+    elif n_hyb == 1:
+        first_slice = hybrid_steps
+        second_slice = []
+    else:
+        first_slice = []
+        second_slice = []
+    first_s2 = sum(1 for x in first_slice if x)
+    second_s2 = sum(1 for x in second_slice if x)
+    first_half_rate = round(first_s2 / len(first_slice), 4) if first_slice else None
+    second_half_rate = round(second_s2 / len(second_slice), 4) if second_slice else None
+
+    elapsed_ticks = int(m.get("elapsed_game_ticks", 0))
+    game_seconds = round(elapsed_ticks / 60.0, 2)
+    episode_seconds = float(m.get("episode_seconds", 0.0))
+    wall_seconds = round(float(m.get("wall_seconds", episode_seconds)), 4)
 
     return {
         "label": label,
@@ -1329,16 +1546,37 @@ def summarize_trajectory(
         "milestones": milestones,
         "milestone_count": len(milestones),
         "steps_executed": steps,
-        "elapsed_game_ticks": int(m.get("elapsed_game_ticks", 0)),
-        "episode_seconds": float(m.get("episode_seconds", 0.0)),
+        "elapsed_game_ticks": elapsed_ticks,
+        "game_seconds": game_seconds,
+        "episode_seconds": episode_seconds,
+        "wall_seconds": wall_seconds,
         "mean_decision_ms": m.get("mean_decision_ms"),
         "mean_systemone_ms": round(1000.0 * s1_lat / s1_calls, 3) if s1_calls > 0 else None,
         "mean_chat_ms": round(1000.0 * chat_lat / chat_calls, 3) if chat_calls > 0 else None,
         "systemone_calls": s1_calls,
         "chat_calls": chat_calls,
-        "system1_accepts": int(m.get("system1_accepts", 0)),
-        "system2_fallbacks": int(m.get("system2_fallbacks", 0)),
+        "system1_accepts": s1_accepts,
+        "system2_fallbacks": s2_fallbacks,
+        "s1_accept_rate": s1_accept_rate,
+        "s2_escalation_rate": s2_escalation_rate,
+        "s2_escalation_first_half_rate": first_half_rate,
+        "s2_escalation_second_half_rate": second_half_rate,
+        "s2_escalation_halves": {
+            "first_half": {
+                "steps": len(first_slice),
+                "s1_accepts": len(first_slice) - first_s2,
+                "s2_fallbacks": first_s2,
+                "s2_rate": first_half_rate,
+            },
+            "second_half": {
+                "steps": len(second_slice),
+                "s1_accepts": len(second_slice) - second_s2,
+                "s2_fallbacks": second_s2,
+                "s2_rate": second_half_rate,
+            },
+        },
         "escalation_reasons": escalation_reasons,
+        "escalation_reason_breakdown": escalation_reason_breakdown,
         "input_tokens": int(m.get("total_input_tokens", 0)),
         "output_tokens": int(m.get("total_output_tokens", 0)),
         "systemone_input_tokens": int(m.get("systemone_input_tokens", 0)),
@@ -1350,6 +1588,162 @@ def summarize_trajectory(
         "invalid_outputs": int(m.get("invalid_outputs", 0)),
         "stuck_detections": int(m.get("stuck_detections", 0)),
     }
+
+
+def _fmt_pct(val: Any) -> str:
+    if isinstance(val, (int, float)):
+        return f"{val * 100:.1f}%"
+    return "-"
+
+
+def _fmt_escalation_cell(row: Mapping[str, Any]) -> str:
+    overall = row.get("s2_escalation_rate")
+    if not isinstance(overall, (int, float)):
+        return "-"
+    h1 = row.get("s2_escalation_first_half_rate")
+    h2 = row.get("s2_escalation_second_half_rate")
+    if isinstance(h1, (int, float)) and isinstance(h2, (int, float)):
+        return f"{_fmt_pct(overall)} ({_fmt_pct(h1)}->{_fmt_pct(h2)})"
+    if isinstance(h1, (int, float)):
+        return f"{_fmt_pct(overall)} ({_fmt_pct(h1)}->-)"
+    return _fmt_pct(overall)
+
+
+def _fmt_breakdown_cell(row: Mapping[str, Any]) -> str:
+    bd = row.get("escalation_reason_breakdown")
+    if not isinstance(bd, Mapping):
+        return "0/0/0/0"
+    return (
+        f"{int(bd.get('low_confidence', 0))}/"
+        f"{int(bd.get('low_margin', 0))}/"
+        f"{int(bd.get('need_system2', 0))}/"
+        f"{int(bd.get('stuck_or_looping', 0))}"
+    )
+
+
+def summarize_campaign(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate per-run summary rows by variant label across tasks/seeds."""
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for r in rows:
+        lbl = str(r.get("label", "-"))
+        grouped.setdefault(lbl, []).append(r)
+
+    out: list[dict[str, Any]] = []
+    for lbl, group in grouped.items():
+        runs = len(group)
+        goals = sum(1 for r in group if r.get("goal_reached"))
+        steps_list = [int(r.get("steps_executed", 0)) for r in group]
+        ticks_list = [int(r.get("elapsed_game_ticks", 0)) for r in group]
+        game_sec_list = [
+            float(r.get("game_seconds", round(int(r.get("elapsed_game_ticks", 0)) / 60.0, 2)))
+            for r in group
+        ]
+        wall_sec_list = [
+            float(r.get("wall_seconds", r.get("episode_seconds", 0.0))) for r in group
+        ]
+        ms_list = [int(r.get("milestone_count", len(r.get("milestones") or []))) for r in group]
+        err_list = [float(r["error_rate"]) for r in group if isinstance(r.get("error_rate"), (int, float))]
+
+        tot_s1_calls = sum(int(r.get("systemone_calls", 0)) for r in group)
+        tot_chat_calls = sum(int(r.get("chat_calls", 0)) for r in group)
+        tot_s1_acc = sum(int(r.get("system1_accepts", 0)) for r in group)
+        tot_s2_fb = sum(int(r.get("system2_fallbacks", 0)) for r in group)
+        tot_hyb = tot_s1_acc + tot_s2_fb
+
+        h1_steps = 0
+        h1_s2 = 0
+        h2_steps = 0
+        h2_s2 = 0
+        bd_tot = {
+            "low_confidence": 0,
+            "low_margin": 0,
+            "need_system2": 0,
+            "stuck_or_looping": 0,
+        }
+        for r in group:
+            halves = r.get("s2_escalation_halves") or {}
+            fh = halves.get("first_half") or {}
+            sh = halves.get("second_half") or {}
+            h1_steps += int(fh.get("steps", 0))
+            h1_s2 += int(fh.get("s2_fallbacks", 0))
+            h2_steps += int(sh.get("steps", 0))
+            h2_s2 += int(sh.get("s2_fallbacks", 0))
+            bd = r.get("escalation_reason_breakdown") or {}
+            for k in bd_tot:
+                bd_tot[k] += int(bd.get(k, 0))
+
+        tot_in = sum(int(r.get("input_tokens", 0)) for r in group)
+        tot_out = sum(int(r.get("output_tokens", 0)) for r in group)
+        tot_stuck = sum(int(r.get("stuck_detections", 0)) for r in group)
+
+        out.append(
+            {
+                "label": lbl,
+                "runs": runs,
+                "goals_reached": goals,
+                "goal_rate": round(goals / runs, 4) if runs > 0 else 0.0,
+                "mean_milestone_count": round(sum(ms_list) / runs, 2) if runs > 0 else 0.0,
+                "mean_steps": round(sum(steps_list) / runs, 2) if runs > 0 else 0.0,
+                "mean_elapsed_game_ticks": round(sum(ticks_list) / runs, 1) if runs > 0 else 0.0,
+                "mean_game_seconds": round(sum(game_sec_list) / runs, 2) if runs > 0 else 0.0,
+                "mean_wall_seconds": round(sum(wall_sec_list) / runs, 2) if runs > 0 else 0.0,
+                "mean_error_rate": round(sum(err_list) / len(err_list), 4) if err_list else None,
+                "total_systemone_calls": tot_s1_calls,
+                "total_chat_calls": tot_chat_calls,
+                "total_system1_accepts": tot_s1_acc,
+                "total_system2_fallbacks": tot_s2_fb,
+                "s1_accept_rate": round(tot_s1_acc / tot_hyb, 4) if tot_hyb > 0 else None,
+                "s2_escalation_rate": round(tot_s2_fb / tot_hyb, 4) if tot_hyb > 0 else None,
+                "s2_escalation_first_half_rate": round(h1_s2 / h1_steps, 4) if h1_steps > 0 else None,
+                "s2_escalation_second_half_rate": round(h2_s2 / h2_steps, 4) if h2_steps > 0 else None,
+                "escalation_reason_breakdown": bd_tot,
+                "total_input_tokens": tot_in,
+                "total_output_tokens": tot_out,
+                "mean_output_tokens": round(tot_out / runs, 1) if runs > 0 else 0.0,
+                "total_stuck_detections": tot_stuck,
+            }
+        )
+    return out
+
+
+def format_campaign_summary_markdown(variant_rows: Sequence[Mapping[str, Any]]) -> str:
+    """Render aggregated per-variant escalation & efficiency comparison table."""
+    headers = [
+        "Variant",
+        "Goal",
+        "Mean Milestones",
+        "Mean Steps",
+        "Mean Ticks (Game s)",
+        "Mean Wall (s)",
+        "S2 Esc (1st->2nd)",
+        "Esc Breakdown (conf/marg/ns2/stuck)",
+        "Output Tokens (Mean / Total)",
+        "Mean Error Rate",
+    ]
+    align = ["---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:"]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "|" + "|".join(align) + "|",
+    ]
+    for r in variant_rows:
+        goals_str = f"{r.get('goals_reached', 0)}/{r.get('runs', 0)} ({_fmt_pct(r.get('goal_rate'))})"
+        ticks_str = f"{r.get('mean_elapsed_game_ticks', 0)} ({r.get('mean_game_seconds', 0)}s)"
+        wall_str = f"{r.get('mean_wall_seconds', 0)}s"
+        out_tok_str = f"{r.get('mean_output_tokens', 0)} / {r.get('total_output_tokens', 0)}"
+        cells = [
+            str(r.get("label", "-")),
+            goals_str,
+            str(r.get("mean_milestone_count", 0)),
+            str(r.get("mean_steps", 0)),
+            ticks_str,
+            wall_str,
+            _fmt_escalation_cell(r),
+            _fmt_breakdown_cell(r),
+            out_tok_str,
+            _fmt_pct(r.get("mean_error_rate")),
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
 
 
 def _fmt_opt(val: Any, suffix: str = "") -> str:
@@ -1376,8 +1770,11 @@ def format_markdown_table(rows: Sequence[Mapping[str, Any]]) -> str:
             "Goal",
             "Milestones",
             "Steps",
-            "Ticks",
+            "Ticks (Game s)",
+            "Wall (s)",
             "S1 / S2 Calls",
+            "S2 Esc (1st->2nd)",
+            "Esc Breakdown (conf/marg/ns2/stuck)",
             "Mean Lat (S1 / Chat)",
             "Tokens (In / Out)",
             "Error Rate",
@@ -1396,6 +1793,9 @@ def format_markdown_table(rows: Sequence[Mapping[str, Any]]) -> str:
         "---:",
         "---:",
         "---:",
+        "---:",
+        "---:",
+        "---:",
     ]
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -1405,7 +1805,16 @@ def format_markdown_table(rows: Sequence[Mapping[str, Any]]) -> str:
         goal_str = "PASS" if r.get("goal_reached") else str(r.get("termination_reason", "-"))
         ms_list = r.get("milestones") or []
         ms_str = f"{r.get('milestone_count', len(ms_list))} ({', '.join(ms_list)})" if ms_list else "0"
+        ticks_val = int(r.get("elapsed_game_ticks", 0))
+        game_sec = r.get("game_seconds")
+        if not isinstance(game_sec, (int, float)):
+            game_sec = round(ticks_val / 60.0, 2)
+        ticks_str = f"{ticks_val} ({game_sec:.1f}s)"
+        wall_val = r.get("wall_seconds", r.get("episode_seconds", 0.0))
+        wall_str = f"{float(wall_val):.1f}s" if isinstance(wall_val, (int, float)) else "-"
         calls_str = f"{r.get('systemone_calls', 0)} / {r.get('chat_calls', 0)}"
+        esc_str = _fmt_escalation_cell(r)
+        bd_str = _fmt_breakdown_cell(r)
         lat_str = f"{_fmt_opt(r.get('mean_systemone_ms'), 'ms')} / {_fmt_opt(r.get('mean_chat_ms'), 'ms')}"
         tok_str = f"{r.get('input_tokens', 0)} / {r.get('output_tokens', 0)}"
         err_val = r.get("error_rate")
@@ -1421,8 +1830,11 @@ def format_markdown_table(rows: Sequence[Mapping[str, Any]]) -> str:
                 goal_str,
                 ms_str,
                 str(r.get("steps_executed", 0)),
-                str(r.get("elapsed_game_ticks", 0)),
+                ticks_str,
+                wall_str,
                 calls_str,
+                esc_str,
+                bd_str,
                 lat_str,
                 tok_str,
                 err_str,
@@ -1580,6 +1992,8 @@ def run_parallel_benchmark(
     wall_seconds = round(time.monotonic() - t0, 3)
     rows = [r for r in ordered_rows if r is not None]
     md_table = format_markdown_table(rows)
+    variant_summary = summarize_campaign(rows)
+    variant_summary_md = format_campaign_summary_markdown(variant_summary) if variant_summary else ""
 
     unique_tasks = list(
         {
@@ -1605,7 +2019,9 @@ def run_parallel_benchmark(
             for t in unique_tasks
         ],
         "results": rows,
+        "variant_summary": variant_summary,
         "markdown_table": md_table,
+        "variant_summary_markdown": variant_summary_md,
     }
     if primary_task is not None and len(unique_tasks) == 1:
         report["task"] = report["tasks"][0]
@@ -1630,7 +2046,10 @@ def run_parallel_benchmark(
                 f"- **Tasks**: {task_summary}\n"
                 f"- **Parallel Workers**: {eff_parallel}, **Wall Seconds**: {wall_seconds}s\n\n"
             )
-        _write_text_atomic(Path(out_md), header + md_table + "\n")
+        md_body = header + md_table + "\n"
+        if variant_summary_md:
+            md_body += "\n## Variant Escalation & Efficiency Summary\n\n" + variant_summary_md + "\n"
+        _write_text_atomic(Path(out_md), md_body)
 
     return report
 
@@ -1726,6 +2145,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--target-plates", type=int, default=1, help="Target iron-plate count for freeplay_smelt.")
     parser.add_argument("--target-level", type=int, default=2, help="Target supply level for base_supply (2=L1 complete, 3=L2 complete).")
     parser.add_argument(
+        "--variants",
+        default=None,
+        help=(
+            "Optional comma-separated named variant presets or campaign alias "
+            "(e.g. 'hybrid_v3_think_soft,hybrid_v3_no_margin_conf04,hybrid_v3_need_system2_only' "
+            "or 'hybrid_escalation_ablation'). Overrides --policies/--formatters/--memories."
+        ),
+    )
+    parser.add_argument(
         "--policies",
         default="clef2_system1,clef2_hybrid,openai_chat",
         help="Comma-separated policy types (clef2_system1,clef2_hybrid,openai_chat,rule_based).",
@@ -1761,8 +2189,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Hybrid Top1-Top2 probability margin threshold.",
     )
     parser.add_argument("--stuck-threshold", type=float, default=0.70, help="Hybrid stuck_or_looping noul threshold.")
+    parser.add_argument(
+        "--enable-need-system2",
+        action="store_true",
+        help="Add explicit `need_system2` (noul) question to /v1/systemone for Clef-2 self-escalation.",
+    )
+    parser.add_argument(
+        "--need-system2-threshold",
+        type=float,
+        default=None,
+        help="Threshold in [0.0, 1.0] for `need_system2` noul escalation (default: 0.50).",
+    )
     parser.add_argument("--max-candidates", type=int, default=16, help="CandidateActionGenerator max candidates.")
-    parser.add_argument("--max-tokens", type=int, default=256, help="Max completion tokens for chat policy.")
+    parser.add_argument("--max-tokens", type=int, default=None, help="Max completion tokens for chat policy (default: 256, or preset default when --variants is used).")
     parser.add_argument(
         "--enable-thinking",
         choices=("auto", "true", "false"),
@@ -1825,6 +2264,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Start an in-process local CPU mock /v1/systemone + /v1/chat/completions server.",
     )
+    parser.add_argument(
+        "--campaign-dir",
+        default=None,
+        help="Optional campaign output directory (auto-sets campaign_summary.json, campaign_summary.md, and trajectories dir unless explicitly overridden).",
+    )
     parser.add_argument("--out-json", default=None, help="Output path for JSON benchmark report.")
     parser.add_argument("--out-md", default=None, help="Output path for Markdown comparison table.")
     parser.add_argument("--save-trajectories-dir", default=None, help="Directory to save per-variant trajectories.")
@@ -1847,6 +2291,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ns._stall_patience_explicit = ns.stall_patience is not None
     if ns.stall_patience is None:
         ns.stall_patience = TASK_DEFAULT_STALL_PATIENCE.get(ns.task, DEFAULT_STALL_PATIENCE)
+    ns._max_tokens_explicit = ns.max_tokens is not None
+    if ns.max_tokens is None:
+        ns.max_tokens = 256
+    ns._need_system2_threshold_explicit = ns.need_system2_threshold is not None
+    if ns.need_system2_threshold is None:
+        ns.need_system2_threshold = 0.50
+    if not 0.0 <= float(ns.need_system2_threshold) <= 1.0:
+        parser.error("--need-system2-threshold must be in [0.0, 1.0]")
     return ns
 
 
@@ -1897,60 +2349,99 @@ def main(argv: Sequence[str] | None = None) -> int:
             s1_url = mock_srv.base_url
 
         variants: list[ABVariantSpec] = []
-        for p in policies:
-            for f in formatters:
-                for m in memories:
-                    label = p if (len(formatters) == 1 and len(memories) == 1) else f"{p}__{f}__{m}"
-                    variants.append(
-                        ABVariantSpec(
-                            label=label,
-                            policy_type=p,
-                            formatter_type=f,
-                            memory_type=m,
-                            base_url=base_url,
-                            model=args.model,
-                            systemone_base_url=s1_url,
-                            systemone_model=args.systemone_model,
-                            api_key=args.api_key,
-                            confidence_threshold=args.confidence_threshold,
-                            confidence_margin_threshold=args.confidence_margin_threshold,
-                            stuck_threshold=args.stuck_threshold,
-                            max_candidates=args.max_candidates,
-                            max_tokens=args.max_tokens,
-                            enable_thinking=enable_thinking,
-                            presence_penalty=args.presence_penalty,
-                            reasoning_close_mode=args.reasoning_close_mode,
-                            reserve_answer_tokens=args.reserve_answer_tokens,
-                            answer_reserve_tokens=args.answer_reserve_tokens,
-                            post_thinking=post_thinking,
-                            candidate_constrained=bool(args.candidate_constrained),
-                            max_tool_turns=args.max_tool_turns,
-                            use_ai_coords=bool(args.use_ai_coords) or m == "ai_workspace",
-                            timeout=args.timeout,
-                        )
+        if args.variants:
+            preset_names = expand_variant_preset_names(args.variants.split(","))
+            max_tok_override = (
+                args.max_tokens if getattr(args, "_max_tokens_explicit", False) else None
+            )
+            ns2_thresh_override = (
+                args.need_system2_threshold
+                if getattr(args, "_need_system2_threshold_explicit", False)
+                else None
+            )
+            for pname in preset_names:
+                variants.append(
+                    build_variant_preset(
+                        pname,
+                        base_url=base_url,
+                        model=args.model,
+                        systemone_base_url=s1_url,
+                        systemone_model=args.systemone_model,
+                        api_key=args.api_key,
+                        timeout=args.timeout,
+                        max_tokens=max_tok_override,
+                        need_system2_threshold=ns2_thresh_override,
                     )
+                )
+        else:
+            for p in policies:
+                for f in formatters:
+                    for m in memories:
+                        label = p if (len(formatters) == 1 and len(memories) == 1) else f"{p}__{f}__{m}"
+                        variants.append(
+                            ABVariantSpec(
+                                label=label,
+                                policy_type=p,
+                                formatter_type=f,
+                                memory_type=m,
+                                base_url=base_url,
+                                model=args.model,
+                                systemone_base_url=s1_url,
+                                systemone_model=args.systemone_model,
+                                api_key=args.api_key,
+                                confidence_threshold=args.confidence_threshold,
+                                confidence_margin_threshold=args.confidence_margin_threshold,
+                                stuck_threshold=args.stuck_threshold,
+                                enable_need_system2=bool(args.enable_need_system2),
+                                need_system2_threshold=float(args.need_system2_threshold),
+                                max_candidates=args.max_candidates,
+                                max_tokens=args.max_tokens,
+                                enable_thinking=enable_thinking,
+                                presence_penalty=args.presence_penalty,
+                                reasoning_close_mode=args.reasoning_close_mode,
+                                reserve_answer_tokens=args.reserve_answer_tokens,
+                                answer_reserve_tokens=args.answer_reserve_tokens,
+                                post_thinking=post_thinking,
+                                candidate_constrained=bool(args.candidate_constrained),
+                                max_tool_turns=args.max_tool_turns,
+                                use_ai_coords=bool(args.use_ai_coords) or m == "ai_workspace",
+                                timeout=args.timeout,
+                            )
+                        )
+
+        out_json = args.out_json
+        out_md = args.out_md
+        save_trajectories_dir = args.save_trajectories_dir
+        if args.campaign_dir:
+            cdir = Path(args.campaign_dir)
+            if out_json is None:
+                out_json = str(cdir / "campaign_summary.json")
+            if out_md is None:
+                out_md = str(cdir / "campaign_summary.md")
+            if save_trajectories_dir is None:
+                save_trajectories_dir = str(cdir)
 
         if len(tasks) == 1:
             report = run_ab_benchmark(
                 tasks[0],
                 variants,
                 parallel=args.parallel,
-                save_trajectories_dir=args.save_trajectories_dir,
+                save_trajectories_dir=save_trajectories_dir,
                 render_replays_dir=args.render_replays_dir,
                 render_mp4=bool(args.render_mp4),
-                out_json=args.out_json,
-                out_md=args.out_md,
+                out_json=out_json,
+                out_md=out_md,
             )
         else:
             jobs = [(t, v) for t in tasks for v in variants]
             report = run_parallel_benchmark(
                 jobs,
                 parallel=args.parallel,
-                save_trajectories_dir=args.save_trajectories_dir,
+                save_trajectories_dir=save_trajectories_dir,
                 render_replays_dir=args.render_replays_dir,
                 render_mp4=bool(args.render_mp4),
-                out_json=args.out_json,
-                out_md=args.out_md,
+                out_json=out_json,
+                out_md=out_md,
             )
         print(report["markdown_table"])
     finally:

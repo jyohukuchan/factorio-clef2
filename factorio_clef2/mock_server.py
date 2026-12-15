@@ -30,6 +30,7 @@ def make_systemone_response(
     phase_choice: str = "gather_raw",
     phase_confidence: float = 0.88,
     stuck_prob: float = 0.05,
+    need_system2_prob: float | None = None,
     progress_level: int = 0,
     progress_confidence: float = 0.80,
 ) -> dict[str, Any]:
@@ -76,6 +77,14 @@ def make_systemone_response(
         answers["stuck_or_looping"] = {
             "type": "noul",
             "noul": round(min(1.0, max(0.0, float(stuck_prob))), 4),
+        }
+
+    # need_system2 (`noul`, optional question)
+    if "need_system2" in questions:
+        eff_need_s2 = 0.10 if need_system2_prob is None else float(need_system2_prob)
+        answers["need_system2"] = {
+            "type": "noul",
+            "noul": round(min(1.0, max(0.0, eff_need_s2)), 4),
         }
 
     # plan_progress (`score`)
@@ -129,6 +138,7 @@ def heuristic_factorio_systemone_handler(
     *,
     confidence: float = 0.91,
     stuck_prob: float = 0.04,
+    need_system2_prob: float | Callable[[dict[str, Any]], float] | None = None,
 ) -> dict[str, Any]:
     """Read ONLY the official `/v1/systemone` request and score candidate choices sensibly."""
     state = request["state"]
@@ -257,11 +267,28 @@ def heuristic_factorio_systemone_handler(
         if chosen is None:
             chosen = _find_candidate_key(criteria, "wait_ticks") or fallback_key
 
+    resolved_need_s2: float | None = None
+    if "need_system2" in request.get("questions", {}):
+        if callable(need_system2_prob):
+            resolved_need_s2 = float(need_system2_prob(request))
+        elif need_system2_prob is not None:
+            resolved_need_s2 = float(need_system2_prob)
+        else:
+            chosen_desc = str(criteria.get(chosen, ""))
+            if any(
+                tok in chosen_desc
+                for tok in ("place_entity", "set_recipe", "start_research")
+            ):
+                resolved_need_s2 = 0.72
+            else:
+                resolved_need_s2 = 0.12
+
     return make_systemone_response(
         request,
         next_action_probs=_sharp_probs(criteria, chosen, confidence),
         phase_choice=phase,
         stuck_prob=stuck_prob,
+        need_system2_prob=resolved_need_s2,
         progress_level=progress,
     )
 
@@ -276,18 +303,78 @@ def heuristic_factorio_chat_handler(request: dict[str, Any]) -> dict[str, Any]:
             break
 
     action: dict[str, Any] | None = None
+    fallback_reason = "fallback"
+    top_candidate_key: str | None = None
     # 1. If SYSTEMONE_JUDGMENT was injected by hybrid policy, use top_candidates[0].action!
     marker = "SYSTEMONE_JUDGMENT:"
     if marker in user_text:
         try:
-            jraw = user_text.split(marker, 1)[1].strip()
+            jraw = user_text.split(marker, 1)[1].split("\nLEGAL CANDIDATE ACTIONS [", 1)[0].strip()
             judgment = json.loads(jraw)
+            fallback_reason = str(judgment.get("fallback_reason") or "fallback")
             tops = (judgment.get("next_action") or {}).get("top_candidates") or []
             if tops and isinstance(tops[0].get("action"), dict):
                 action = dict(tops[0]["action"])
-                action["plan_note"] = f"system2_resolved:{judgment.get('fallback_reason', 'fallback')}"
+                action["plan_note"] = f"system2_resolved:{fallback_reason}"
+                if isinstance(tops[0].get("key"), str):
+                    top_candidate_key = tops[0]["key"]
         except (ValueError, TypeError, KeyError):
             action = None
+
+    # 1b. If Candidate-Constrained mode is active, reply with `{"candidate_index": ..., "plan_note": ...}`.
+    cand_marker = "LEGAL CANDIDATE ACTIONS ["
+    if cand_marker in user_text:
+        cand_block = user_text.split(cand_marker, 1)[1]
+        cand_actions: list[tuple[int, dict[str, Any]]] = []
+        for line in cand_block.splitlines():
+            m_line = re.match(r"^\[(\d+)\]\s+\([^)]+\)\s+.*?\|\s+(\{.*\})\s*$", line.strip())
+            if m_line:
+                try:
+                    cand_actions.append((int(m_line.group(1)), json.loads(m_line.group(2))))
+                except ValueError:
+                    continue
+        chosen_idx = 0
+        if cand_actions:
+            chosen_idx = cand_actions[0][0]
+            if action is not None:
+                clean_target = {k: v for k, v in action.items() if k != "plan_note"}
+                matched = next(
+                    (idx for idx, act in cand_actions if act == clean_target),
+                    None,
+                )
+                if matched is not None:
+                    chosen_idx = matched
+                elif top_candidate_key and top_candidate_key.startswith("c"):
+                    try:
+                        k_idx = int(top_candidate_key[1:])
+                        if any(idx == k_idx for idx, _ in cand_actions):
+                            chosen_idx = k_idx
+                    except ValueError:
+                        pass
+        constrained_resp = {
+            "candidate_index": chosen_idx,
+            "plan_note": f"system2_resolved:{fallback_reason}",
+        }
+        content = json.dumps(constrained_resp, separators=(",", ":"), ensure_ascii=False)
+        prompt_tokens = _estimate_tokens(messages)
+        completion_tokens = max(12, (len(content) + 3) // 4 + 24)
+        return {
+            "id": "chatcmpl-mock-system2",
+            "object": "chat.completion",
+            "model": str(request.get("model") or "mock-chat"),
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        }
 
     # 2. Otherwise inspect JSON payload from CompactJsonFormatter or plain state text.
     if action is None:
@@ -358,10 +445,16 @@ class MockSystemOneServer:
         systemone_handler: SystemOneHandler | None = None,
         chat_handler: ChatHandler | None = None,
         validate_requests: bool = True,
+        need_system2_prob: float | Callable[[dict[str, Any]], float] | None = None,
     ) -> None:
-        self.systemone_handler: SystemOneHandler = (
-            systemone_handler or heuristic_factorio_systemone_handler
-        )
+        self.need_system2_prob = need_system2_prob
+        if systemone_handler is not None:
+            self.systemone_handler: SystemOneHandler = systemone_handler
+        else:
+            self.systemone_handler = lambda req: heuristic_factorio_systemone_handler(
+                req,
+                need_system2_prob=self.need_system2_prob,
+            )
         self.chat_handler: ChatHandler = chat_handler or heuristic_factorio_chat_handler
         self.validate_requests = validate_requests
         self._lock = threading.Lock()

@@ -1087,6 +1087,8 @@ class Clef2PolicyConfig:
     confidence_threshold: float = 0.60
     confidence_margin_threshold: float = 0.0
     stuck_threshold: float = 0.70
+    enable_need_system2: bool = False
+    need_system2_threshold: float = 0.50
     max_candidates: int = 16
     static_rules: str | None = None
     strict_systemone_response: bool = False
@@ -1117,6 +1119,13 @@ class Clef2PolicyConfig:
             raise ValueError("confidence_margin_threshold must be in [0.0, 1.0]")
         if not 0.0 <= self.stuck_threshold <= 1.0:
             raise ValueError("stuck_threshold must be in [0.0, 1.0]")
+        if (
+            isinstance(self.need_system2_threshold, bool)
+            or not isinstance(self.need_system2_threshold, (int, float))
+            or not math.isfinite(float(self.need_system2_threshold))
+            or not 0.0 <= float(self.need_system2_threshold) <= 1.0
+        ):
+            raise ValueError("need_system2_threshold must be in [0.0, 1.0]")
         if not 1 <= self.max_candidates <= 64:
             raise ValueError("max_candidates must be in [1, 64]")
         if self.presence_penalty is not None:
@@ -1191,6 +1200,19 @@ SYSTEMONE_STUCK_CRITERIA: dict[str, str] = {
     "false": "The agent is making normal progress with executable actions.",
 }
 
+SYSTEMONE_NEED_SYSTEM2_CRITERIA: dict[str, str] = {
+    "true": (
+        "Yes — escalate to System 2: multi-step planning, recipe/ingredient math via Python, "
+        "2D spatial layout/fluid/power placement, tech/research strategy, or ambiguous trade-off "
+        "requiring System 2."
+    ),
+    "false": (
+        "No — System 1 can execute immediately: straightforward local tactical action such as "
+        "continuing mining, walking to a known target, refueling/collecting from an active "
+        "machine, or simple direct craft."
+    ),
+}
+
 SYSTEMONE_PROGRESS_CRITERIA: list[str] = [
     "No progress yet",
     "Basic resources gathered",
@@ -1215,6 +1237,7 @@ def build_systemone_request(
     candidate_set: CandidateSet,
     static_rules: str | None = None,
     local_grid: str | None = None,
+    enable_need_system2: bool = False,
 ) -> dict[str, Any]:
     """Build an official Cloudflare/clef-2 `/v1/systemone` request `{model, state, questions}`.
 
@@ -1288,6 +1311,16 @@ def build_systemone_request(
             "criteria": list(SYSTEMONE_PROGRESS_CRITERIA),
         },
     }
+    if enable_need_system2:
+        questions["need_system2"] = {
+            "type": "noul",
+            "instructions": (
+                "Does this step require System 2 (multi-step planning, recipe/ingredient math "
+                "via Python, 2D spatial layout/fluid/power placement, tech/research strategy, "
+                "or ambiguous trade-off) rather than immediate System 1 local tactical execution?"
+            ),
+            "criteria": dict(SYSTEMONE_NEED_SYSTEM2_CRITERIA),
+        }
 
     req = {
         "model": model,
@@ -1349,6 +1382,8 @@ class SystemOneJudgment:
     input_tokens: int
     output_tokens: int
     top1_top2_margin: float = 1.0
+    need_system2_probability: float | None = None
+    needs_system2: bool = False
 
     def to_dict(
         self,
@@ -1388,6 +1423,11 @@ class SystemOneJudgment:
                 "output_tokens": self.output_tokens,
             },
         }
+        if self.need_system2_probability is not None:
+            out["need_system2"] = {
+                "needs_system2": self.needs_system2,
+                "noul": round(self.need_system2_probability, 4),
+            }
         if fallback_reason is not None:
             out["fallback_reason"] = fallback_reason
         return out
@@ -1398,6 +1438,7 @@ def parse_systemone_response(
     candidate_set: CandidateSet,
     *,
     stuck_threshold: float = 0.70,
+    need_system2_threshold: float = 0.50,
     top_k: int = 3,
 ) -> SystemOneJudgment:
     """Strictly parse an official `/v1/systemone` `{model, answers, usage}` response."""
@@ -1495,6 +1536,34 @@ def parse_systemone_response(
                 is_stuck = ch == "true"
                 stuck_prob = 1.0 if is_stuck else 0.0
 
+    # Need System 2 (`type: "noul"` official; optional question)
+    need_s2_prob: float | None = None
+    needs_system2 = False
+    need_s2_ans = answers.get("need_system2")
+    if isinstance(need_s2_ans, Mapping):
+        ntype = need_s2_ans.get("type")
+        if ntype == "noul" or "noul" in need_s2_ans:
+            val = need_s2_ans.get("noul")
+            if not _is_finite_prob(val):
+                raise ValueError(f"Invalid need_system2 noul probability: {val!r}")
+            need_s2_prob = float(val)
+            needs_system2 = need_s2_prob >= need_system2_threshold
+        elif ntype == "choice" and isinstance(need_s2_ans.get("choice"), str):
+            ch = need_s2_ans["choice"].lower()
+            nprobs = need_s2_ans.get("probabilities") or {}
+            pos_val: float | None = None
+            if isinstance(nprobs, Mapping):
+                if _is_finite_prob(nprobs.get("true")):
+                    pos_val = float(nprobs["true"])
+                elif _is_finite_prob(nprobs.get("yes")):
+                    pos_val = float(nprobs["yes"])
+            if pos_val is not None:
+                need_s2_prob = pos_val
+                needs_system2 = need_s2_prob >= need_system2_threshold
+            else:
+                needs_system2 = ch in {"true", "yes"}
+                need_s2_prob = 1.0 if needs_system2 else 0.0
+
     # Plan progress (`type: "score"` official)
     progress_score: float | None = None
     progress_conf: float | None = None
@@ -1538,6 +1607,8 @@ def parse_systemone_response(
         input_tokens=in_tok,
         output_tokens=out_tok,
         top1_top2_margin=top1_top2_margin,
+        need_system2_probability=need_s2_prob,
+        needs_system2=needs_system2,
     )
 
 
@@ -2089,6 +2160,7 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
             candidate_set=candidate_set,
             static_rules=self.config.static_rules,
             local_grid=structured.get("local_grid") if isinstance(structured.get("local_grid"), str) else None,
+            enable_need_system2=self.config.enable_need_system2,
         )
         return req, candidate_set
 
@@ -2113,6 +2185,7 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
                 candidate_set=cand_set,
                 static_rules=self.config.static_rules,
                 local_grid=payload.get("local_grid") if isinstance(payload.get("local_grid"), str) else None,
+                enable_need_system2=self.config.enable_need_system2,
             )
 
         validate_systemone_request(payload)
@@ -2153,6 +2226,12 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
             "confidence_threshold": self.config.confidence_threshold,
             "top1_top2_margin": round(judgment.top1_top2_margin, 4),
             "confidence_margin_threshold": self.config.confidence_margin_threshold,
+            "enable_need_system2": bool(self.config.enable_need_system2),
+            "need_system2_prob": round(judgment.need_system2_probability, 4)
+            if judgment.need_system2_probability is not None
+            else None,
+            "need_system2_threshold": self.config.need_system2_threshold,
+            "needs_system2": bool(self.config.enable_need_system2 and judgment.needs_system2),
             "stuck_prob": round(judgment.stuck_probability, 4),
             "stuck_threshold": self.config.stuck_threshold,
             "is_stuck": judgment.is_stuck,
@@ -2172,6 +2251,7 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
                     res,
                     candidate_set,
                     stuck_threshold=self.config.stuck_threshold,
+                    need_system2_threshold=self.config.need_system2_threshold,
                 )
                 action = self.action_interface.validate_action(judgment.selected_action)
             except (ValueError, TypeError, KeyError, OSError, RecursionError) as exc:
@@ -2264,6 +2344,7 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
                             raw_res,
                             candidate_set,
                             stuck_threshold=self.config.stuck_threshold,
+                            need_system2_threshold=self.config.need_system2_threshold,
                         )
                     except (ValueError, TypeError, KeyError) as exc:
                         self.invalid_outputs += 1
@@ -2272,11 +2353,18 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
                     else:
                         if judgment.is_stuck:
                             self.stuck_detections += 1
-                        confident = judgment.confidence >= self.config.confidence_threshold
-                        margin_ok = (
-                            judgment.top1_top2_margin >= self.config.confidence_margin_threshold
+                        confident = (
+                            self.config.confidence_threshold <= 0.0
+                            or judgment.confidence >= self.config.confidence_threshold
                         )
-                        if confident and margin_ok and not judgment.is_stuck:
+                        margin_ok = (
+                            self.config.confidence_margin_threshold <= 0.0
+                            or judgment.top1_top2_margin >= self.config.confidence_margin_threshold
+                        )
+                        need_s2_triggered = bool(
+                            self.config.enable_need_system2 and judgment.needs_system2
+                        )
+                        if confident and margin_ok and not need_s2_triggered and not judgment.is_stuck:
                             try:
                                 action = self.action_interface.validate_action(judgment.selected_action)
                             except (ValueError, TypeError) as exc:
@@ -2292,7 +2380,7 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
                                 self.system1_accepts += 1
                                 jdict = judgment.to_dict(decision_source="system1")
                                 self.last_systemone_judgment = jdict
-                                self.last_decision_meta = {
+                                s1_meta: dict[str, Any] = {
                                     "decision_source": "system1",
                                     "selected_key": judgment.selected_key,
                                     "confidence": round(judgment.confidence, 4),
@@ -2311,6 +2399,12 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
                                         judgment, escalated=False, reason=None
                                     ),
                                 }
+                                if judgment.need_system2_probability is not None:
+                                    s1_meta["needs_system2"] = need_s2_triggered
+                                    s1_meta["need_system2_prob"] = round(
+                                        judgment.need_system2_probability, 4
+                                    )
+                                self.last_decision_meta = s1_meta
                                 return action
                         else:
                             reasons: list[str] = []
@@ -2318,6 +2412,8 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
                                 reasons.append("low_confidence")
                             if not margin_ok:
                                 reasons.append("low_margin")
+                            if need_s2_triggered:
+                                reasons.append("need_system2")
                             if judgment.is_stuck:
                                 reasons.append("stuck")
                             if reasons == ["stuck"]:
@@ -2421,6 +2517,7 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
                 na = self.last_systemone_judgment.get("next_action") or {}
                 ph = self.last_systemone_judgment.get("phase") or {}
                 st = self.last_systemone_judgment.get("stuck_or_looping") or {}
+                ns2 = self.last_systemone_judgment.get("need_system2")
                 meta.update(
                     {
                         "system1_top_choice": na.get("choice"),
@@ -2431,6 +2528,9 @@ class Clef2SystemOnePolicy(OpenAIChatPolicy):
                         "stuck_prob": st.get("noul"),
                     }
                 )
+                if isinstance(ns2, Mapping):
+                    meta["needs_system2"] = ns2.get("needs_system2")
+                    meta["need_system2_prob"] = ns2.get("noul")
             self.last_decision_meta = meta
         return action
 
@@ -2931,7 +3031,8 @@ class AgentRunner:
                 ) if hasattr(cfg, k)},
                 "policy_settings": {k: getattr(policy_cfg, k) for k in (
                     "model", "systemone_model", "systemone_mode", "confidence_threshold",
-                    "confidence_margin_threshold", "stuck_threshold", "max_candidates",
+                    "confidence_margin_threshold", "stuck_threshold",
+                    "enable_need_system2", "need_system2_threshold", "max_candidates",
                     "temperature", "max_tokens", "enable_thinking", "presence_penalty",
                     "reasoning_close_mode", "reserve_answer_tokens", "answer_reserve_tokens",
                     "post_thinking", "candidate_constrained", "enable_workspace_tools",
